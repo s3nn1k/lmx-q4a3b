@@ -30,13 +30,13 @@
 Зависимости: 4
 Исполнитель: worker + reviewer
 - поле `tools` в `generate` -> шаблон с инструментами; `tool_calls` в SSE и `finish_reason`; маппинг истории OpenAI - полдня
-Статус: в работе
+Статус: смержен
 
 ### 6. Подключение к pi и замер - ~/projects/personal/localmax
 Зависимости: 5
 Исполнитель: main
 - `models.json` для pi, сессия с инструментами, замер tok/s, prefill, RSS; README - 3 ч
-Статус: todo
+Статус: в работе
 
 ## Выкатка
 1. Запустить `lmx-engine api --model qwen4-35b-a3b --variant ud_iq2_xxs --context 131072 --port 8090` -> `GET /v1/models` отвечает, pi видит модель -> сессия в pi
