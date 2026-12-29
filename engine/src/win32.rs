@@ -458,10 +458,6 @@ pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     open_flags(path, NO_BUFFERING)
 }
 
-pub fn open_wide(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    open_flags(path, NO_BUFFERING | OVERLAPPED_IO)
-}
-
 pub fn read_at(f: &std::fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
     use std::os::windows::fs::FileExt;
     let mut got = 0;
@@ -476,49 +472,6 @@ pub fn read_at(f: &std::fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<u
         }
     }
     Ok(got)
-}
-
-pub fn read_many(f: &std::fs::File, at: &[u64], bufs: &mut [u8]) -> Result<(), String> {
-    if at.is_empty() {
-        return Ok(());
-    }
-    let each = bufs.len() / at.len() / PAGE * PAGE;
-    let list: Vec<(u64, usize, usize)> = at.iter().enumerate().map(|(i, o)| (*o, i * each, each)).collect();
-    read_spans(f, &list, bufs)
-}
-
-pub fn read_spans(f: &std::fs::File, list: &[(u64, usize, usize)], buf: &mut [u8]) -> Result<(), String> {
-    use std::os::windows::io::AsRawHandle;
-    const PENDING: u32 = 997;
-    const END_OF_FILE: u32 = 38;
-    let h = f.as_raw_handle() as HANDLE;
-    let mut bad = None;
-    for part in list.chunks(64) {
-        let mut os: Vec<OVERLAPPED> = part.iter().map(|s| OVERLAPPED { Internal: 0, InternalHigh: 0, Offset: s.0 as u32, OffsetHigh: (s.0 >> 32) as u32, hEvent: unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) } }).collect();
-        let mut on = vec![true; os.len()];
-        for (i, o) in os.iter_mut().enumerate() {
-            let p = buf[part[i].1..part[i].1 + part[i].2].as_mut_ptr();
-            let ok = unsafe { ReadFile(h, p, part[i].2 as u32, std::ptr::null_mut(), o) };
-            let e = if ok == 0 { unsafe { GetLastError() } } else { 0 };
-            if ok == 0 && e != PENDING {
-                on[i] = false;
-                if e != END_OF_FILE {
-                    bad = Some(e);
-                }
-            }
-        }
-        for (i, o) in os.iter_mut().enumerate() {
-            let mut n = 0;
-            if on[i] && unsafe { GetOverlappedResult(h, o, &mut n, 1) } == 0 {
-                let e = unsafe { GetLastError() };
-                if e != END_OF_FILE {
-                    bad = Some(e);
-                }
-            }
-            unsafe { CloseHandle(o.hEvent) };
-        }
-    }
-    bad.map_or(Ok(()), |e| Err(format!("read failed with code {e}")))
 }
 
 pub fn open_write_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {

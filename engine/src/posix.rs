@@ -538,10 +538,6 @@ pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-pub fn open_wide(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    open_raw(path)
-}
-
 pub fn read_at(f: &std::fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
     use std::os::unix::fs::FileExt;
     let mut got = 0;
@@ -560,42 +556,6 @@ pub fn read_at(f: &std::fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<u
         }
     }
     Ok(got)
-}
-
-pub fn read_many(f: &std::fs::File, at: &[u64], bufs: &mut [u8]) -> Result<(), String> {
-    if at.is_empty() {
-        return Ok(());
-    }
-    let each = bufs.len() / at.len() / DIRECT_PAGE * DIRECT_PAGE;
-    let list: Vec<(u64, usize, usize)> = at.iter().enumerate().map(|(i, o)| (*o, i * each, each)).collect();
-    read_spans(f, &list, bufs)
-}
-
-pub fn read_spans(f: &std::fs::File, list: &[(u64, usize, usize)], buf: &mut [u8]) -> Result<(), String> {
-    let mut jobs: Vec<(u64, &mut [u8])> = Vec::with_capacity(list.len());
-    let (mut rest, mut from) = (buf, 0);
-    for (off, at, len) in list {
-        let (_, r) = rest.split_at_mut(at - from);
-        let (a, r) = r.split_at_mut(*len);
-        jobs.push((*off, a));
-        rest = r;
-        from = at + len;
-    }
-    let per = jobs.len().div_ceil(8).max(1);
-    let bad = std::sync::Mutex::new(None);
-    std::thread::scope(|s| {
-        for part in jobs.chunks_mut(per) {
-            let bad = &bad;
-            s.spawn(move || {
-                for (off, buf) in part.iter_mut() {
-                    if let Err(e) = read_at(f, *off, buf) {
-                        *bad.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
-                    }
-                }
-            });
-        }
-    });
-    bad.into_inner().unwrap_or_else(|p| p.into_inner()).map_or(Ok(()), Err)
 }
 
 #[cfg(target_os = "linux")]

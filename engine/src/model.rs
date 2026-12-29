@@ -67,7 +67,7 @@ impl W {
     }
 }
 
-pub const SUPPORTED: &[&str] = &["qwen4exp", "qwen35moe", "qwen3moe", "lfm2moe", "gpt-oss", "deepseek2", "gemma4"];
+pub const SUPPORTED: &[&str] = &["qwen4exp", "qwen35moe", "qwen3moe", "lfm2moe", "gpt-oss", "gemma4"];
 
 pub struct Config {
     pub n_layer: usize,

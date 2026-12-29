@@ -44,6 +44,12 @@
 - kind gate/up/down на слой, упаковка в push-constant, GU-шейдеры (включая apple), продюсеры DeepSeek, тест - полдня
 Статус: смержен
 
+### 8. Удаление DeepSeek - ~/projects/personal/localmax
+Зависимости: 7
+Исполнитель: worker + reviewer
+- удаление deepseek/**, ds_* и мёртвых шейдеров/модулей, чистка build/catalog/runtime/tuner/fetch/gpu/kernels/tokenizer/tools - полдня
+Статус: смержен
+
 ## Выкатка
 1. Запустить `lmx-engine api --model qwen4-35b-a3b --variant ud_iq2_xxs --context 131072 --port 8090` -> `GET /v1/models` отвечает, pi видит модель -> сессия в pi
 Откат: остановить процесс, убрать провайдера из `~/.pi/agent/models.json`

@@ -148,68 +148,6 @@ pub fn dot_k_multi(ty: u32, row: &[u8], qxs: &[&Q8K], out: &mut [f32]) {
     }
 }
 
-pub fn dot_deep(ty: u32, row: &[u8], qxs: &[&Q8K], out: &mut [f32]) {
-    if ty != 16 {
-        return dot_k_multi(ty, row, qxs, out);
-    }
-    for (x, o) in qxs.chunks(4).zip(out.chunks_mut(4)) {
-        unsafe {
-            match *x {
-                [a] => o[..1].copy_from_slice(&dot_iq2xxs_masked(row, [a])),
-                [a, b] => o[..2].copy_from_slice(&dot_iq2xxs_masked(row, [a, b])),
-                [a, b, c] => o[..3].copy_from_slice(&dot_iq2xxs_masked(row, [a, b, c])),
-                [a, b, c, d] => o[..4].copy_from_slice(&dot_iq2xxs_masked(row, [a, b, c, d])),
-                _ => {}
-            }
-        }
-    }
-}
-
-const PLACE: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
-
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
-unsafe fn dot_iq2xxs_masked<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
-    let g = crate::iqgrid::IQ2XXS_GRID.as_ptr();
-    let xq: [*const i8; N] = std::array::from_fn(|t| qx[t].q.as_ptr());
-    let xd: [*const f32; N] = std::array::from_fn(|t| qx[t].d.as_ptr());
-    let mut acc = [_mm256_setzero_ps(); N];
-    let odd = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
-    let nib = _mm256_set1_epi8(15);
-    let spread = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
-    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-    let one = _mm256_set1_epi8(1);
-    let mut m = [0i32; 8];
-    for sb in 0..row.len() / 66 {
-        let b = row.as_ptr().add(sb * 66);
-        _mm_prefetch(b.add(512) as *const i8, _MM_HINT_T0);
-        let d = 0.125 * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p(b) as i32)));
-        let s = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_loadu_ps(b.add(2) as *const f32), _mm256_loadu_ps(b.add(34) as *const f32), 0xDD));
-        let a = _mm256_or_si256(_mm256_and_si256(s, _mm256_set1_epi32(0x7F)), _mm256_and_si256(_mm256_slli_epi32(s, 1), _mm256_set1_epi32(0x7F00)));
-        let c = _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32(s, 2), _mm256_set1_epi32(0x7F0000)), _mm256_and_si256(_mm256_slli_epi32(s, 3), _mm256_set1_epi32(0x7F000000)));
-        let x = _mm256_or_si256(a, c);
-        let p = _mm256_xor_si256(_mm256_shuffle_epi8(odd, _mm256_and_si256(x, nib)), _mm256_shuffle_epi8(odd, _mm256_and_si256(_mm256_srli_epi16(x, 4), nib)));
-        _mm256_storeu_si256(m.as_mut_ptr() as *mut __m256i, _mm256_or_si256(x, p));
-        let mut sumi = [_mm256_setzero_si256(); N];
-        for ib in 0..8usize {
-            let q = b.add(2 + 8 * ib);
-            let lo = _mm_loadh_pd(_mm_load_sd(g.add(*q as usize) as *const f64), g.add(*q.add(1) as usize) as *const f64);
-            let hi = _mm_loadh_pd(_mm_load_sd(g.add(*q.add(2) as usize) as *const f64), g.add(*q.add(3) as usize) as *const f64);
-            let w = _mm256_castpd_si256(_mm256_insertf128_pd(_mm256_castpd128_pd256(lo), hi, 1));
-            let kv = _mm256_set1_epi16(2 * (*q.add(7) >> 4) as i16 + 1);
-            let s = _mm256_shuffle_epi8(_mm256_set1_epi32(*m.get_unchecked(PLACE[ib])), spread);
-            let s = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(s, bits), bits), one);
-            for t in 0..N {
-                let x = _mm256_loadu_si256(xq[t].add(sb * 256 + 32 * ib) as *const __m256i);
-                sumi[t] = _mm256_add_epi32(sumi[t], dot_scaled!(w, _mm256_sign_epi8(x, s), kv));
-            }
-        }
-        for t in 0..N {
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * *xd[t].add(sb)), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
-        }
-    }
-    std::array::from_fn(|t| hsum(acc[t]))
-}
-
 const fn sign_mask(s: u32) -> u64 {
     let mut v = 0u64;
     let mut j = 0;
@@ -425,50 +363,6 @@ unsafe fn dot_iq1s_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
         return dot_iq1s_deposit::<N>(row, qx);
     }
     dot_iq1s_shuffle::<N>(row, qx)
-}
-
-pub fn dot_ff(a: &[f32], b: &[f32]) -> f32 {
-    unsafe { dot_ff_avx(a, b) }
-}
-
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
-unsafe fn dot_ff_avx(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let (p, q) = (a.as_ptr(), b.as_ptr());
-    let mut s = [_mm256_setzero_ps(); 4];
-    let mut i = 0;
-    while i + 32 <= n {
-        for k in 0..4 {
-            s[k] = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(i + 8 * k)), _mm256_loadu_ps(q.add(i + 8 * k)), s[k]);
-        }
-        i += 32;
-    }
-    let mut r = hsum(_mm256_add_ps(_mm256_add_ps(s[0], s[1]), _mm256_add_ps(s[2], s[3])));
-    while i < n {
-        r += *p.add(i) * *q.add(i);
-        i += 1;
-    }
-    r
-}
-
-pub fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
-    unsafe { axpy_avx(a, x, y) }
-}
-
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
-unsafe fn axpy_avx(a: f32, x: &[f32], y: &mut [f32]) {
-    let n = x.len().min(y.len());
-    let v = _mm256_set1_ps(a);
-    let mut i = 0;
-    while i + 8 <= n {
-        let o = y.as_mut_ptr().add(i);
-        _mm256_storeu_ps(o, _mm256_fmadd_ps(v, _mm256_loadu_ps(x.as_ptr().add(i)), _mm256_loadu_ps(o)));
-        i += 8;
-    }
-    while i < n {
-        y[i] += a * x[i];
-        i += 1;
-    }
 }
 
 iq_dot!(dot_iq2xxs_n, 66, 0.125, |b, ib| {

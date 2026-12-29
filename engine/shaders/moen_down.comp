@@ -61,11 +61,6 @@ void main() {
         float s = 0.0;
         for (uint i = 0u; i < 16u; i++) s += red[(lr * 8u + t) * 16u + i];
         uint pi = ps + t;
-#ifdef DS
-        if (p.oai == 1u) s += p.eb.v[bb + r];
-        p.o.v[pi * p.rows + r] = p.pw.v[pi] * s;
-#else
         p.o.v[pi * p.rows + r] = p.pw.v[pi] * (s + (p.oai == 1u ? p.eb.v[bb + r] : 0.0));
-#endif
     }
 }

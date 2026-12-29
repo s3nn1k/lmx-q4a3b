@@ -84,21 +84,6 @@ void main() {
             g += red[t * 8u + i];
             u += red[64u + t * 8u + i];
         }
-#ifdef DS
-        float y;
-        if (p.oai == 3u) {
-            float c = min(g, 10.0);
-            y = c / (1.0 + exp(-c)) * clamp(u, -10.0, 10.0);
-        } else if (p.oai == 2u) {
-            y = gelu_t(g) * u;
-        } else if (p.oai == 1u) {
-            y = oai_act(g + p.eb.v[bb + r], u + p.eb.v[bb + p.rows + r]);
-        } else {
-            y = g / (1.0 + exp(-g)) * u;
-        }
-        p.hh.v[(ps + t) * p.rows + r] = y;
-#else
         p.hh.v[(ps + t) * p.rows + r] = p.oai == 1u ? oai_act(g + p.eb.v[bb + r], u + p.eb.v[bb + p.rows + r]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
-#endif
     }
 }

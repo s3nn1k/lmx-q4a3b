@@ -5,9 +5,7 @@ mod turbo;
 mod turbodata;
 mod trainer;
 mod tools;
-mod deepseek;
 mod fetch;
-mod form;
 mod gguf;
 mod gmodel;
 mod gpu;
@@ -23,7 +21,6 @@ mod model;
 mod neon;
 mod pool;
 mod quant;
-mod leash;
 mod runtime;
 mod simd;
 mod tokenizer;
@@ -135,7 +132,7 @@ fn model_state(s: &State, reason: &str) -> Json {
         .set("loaded_secs", s.model.as_ref().map(|m| m.since.elapsed().as_secs()))
         .set("context", s.model.as_ref().map(|m| m.context))
         .set("variant", s.model.as_ref().and_then(|m| m.variant.clone()))
-        .set("turbo", s.model.as_ref().map(|m| if m.engine.deep.is_some() { m.turbo } else { m.engine.turbo }))
+        .set("turbo", s.model.as_ref().map(|m| m.engine.turbo))
         .set("gpu_off", s.model.as_ref().and_then(|m| m.engine.slow.clone()))
         .set("idle_unload_secs", s.idle_unload_secs)
         .set("image", image::ACTIVE.load(Ordering::SeqCst))
@@ -161,26 +158,15 @@ fn context_of(msg: &Json) -> usize {
 }
 
 fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool) -> Result<(), String> {
-    let context = match catalog::MODELS.iter().find(|m| m.id == id && m.arch == deepseek::ARCH) {
-        Some(_) => context.min(deepseek::most_context(ensure_hw(state).primary_gpu().map(|g| g.usable_vram_bytes()).unwrap_or(0))),
-        None => context,
-    };
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = lock(state).model.as_mut().filter(|m| m.engine.deep.is_some()) {
-        m.turbo = turbo;
-    }
     if lock(state).model.as_ref().map(|m| m.id == id && m.context == context && m.turbo == turbo && variant.map(|v| runtime::variant_for(id, v) == m.variant).unwrap_or(true)).unwrap_or(false) {
         return Ok(());
     }
     if image::BUSY.load(Ordering::SeqCst) {
         return Err("An image is being made right now. Wait for it to finish, or stop it in the Image tab.".into());
     }
-    let old = lock(state).model.as_ref().filter(|m| m.engine.deep.is_some()).map(|m| Arc::downgrade(&m.engine));
     unload(&mut lock(state));
-    if let Some(old) = old {
-        runtime::let_go(old);
-    }
     image::ACTIVE.store(false, Ordering::SeqCst);
     let prefer = {
         let h = ensure_hw(state);
@@ -361,9 +347,6 @@ fn handle(msg: Json, state: &Shared) {
                     };
                     let t = Instant::now();
                     let r = runtime::prime(&engine, effort, video);
-                    if !runtime::has_tool_base(&engine, effort, video) {
-                        ipc::send(&Json::obj().set("type", "prime_stopped"));
-                    }
                     match r {
                         Ok(true) => {
                             ipc::log("info", format!("tool prefix cached in {:.1}s", t.elapsed().as_secs_f64()));
@@ -580,8 +563,7 @@ fn handle(msg: Json, state: &Shared) {
             let asked = &messages[..messages.len() - (params.summary as usize).min(messages.len())];
             let wanted = tools::wants_tools(asked);
             let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
-            let request = if engine.deep.is_some() { messages.iter().filter(|m| m.role == "user").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n") } else { String::new() };
-            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
+            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, ..c });
             match agent {
                 Some(cfg) => {
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -1457,17 +1439,6 @@ fn main() {
                 std::process::exit(0);
             }
             std::process::exit(fetch::run(std::path::Path::new(p)));
-        }
-        Some("deepseek-starts") => {
-            let Some(out) = args.get(1) else {
-                eprintln!("usage: lmx-engine deepseek-starts <file>");
-                std::process::exit(2);
-            };
-            let r = runtime::load("deepseek-v4.1-flash", 4, 16384, Some("ud_iq1_s"), false).and_then(|(e, _)| runtime::make_starts(&e, std::path::Path::new(out)));
-            if let Err(e) = r {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
         }
         Some("generate") => {
             let (Some(p), Some(msg)) = (args.get(1), args.get(2)) else {

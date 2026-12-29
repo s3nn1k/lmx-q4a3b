@@ -1,4 +1,3 @@
-use crate::deepseek::{self, Deep};
 use crate::gguf;
 use crate::gmodel::{GSession, GpuModel};
 use crate::ipc;
@@ -7,14 +6,13 @@ use crate::model;
 use crate::tokenizer::{self, ChatMessage, Effort, StreamDecoder};
 use crate::tools;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct Engine {
     pub model: Option<Arc<model::Model>>,
     pub gpu: std::sync::Mutex<Option<GpuState>>,
-    pub deep: Option<Mutex<Deep>>,
     pub tok: tokenizer::Tokenizer,
     usage_path: PathBuf,
     pub turbo: bool,
@@ -45,10 +43,7 @@ fn write_usage(path: &Path, n_layer: usize, n_expert: usize, v: &[f32]) {
 
 impl Engine {
     pub fn save_usage(&self) {
-        let snapshot = match &self.deep {
-            Some(d) => Some(d.lock().unwrap_or_else(|e| e.into_inner()).usage()),
-            None => self.gpu.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.usage()),
-        };
+        let snapshot = self.gpu.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.usage());
         if let Some((nl, ne, v)) = snapshot {
             write_usage(&self.usage_path, nl, ne, &v);
         }
@@ -57,10 +52,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let snapshot = match self.deep.as_mut() {
-            Some(d) => Some(d.get_mut().unwrap_or_else(|e| e.into_inner()).usage()),
-            None => self.gpu.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.usage()),
-        };
+        let snapshot = self.gpu.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.usage());
         if let Some((nl, ne, v)) = snapshot {
             write_usage(&self.usage_path, nl, ne, &v);
         }
@@ -98,63 +90,8 @@ impl Drop for WarmBar {
     }
 }
 
-static FILLING: AtomicUsize = AtomicUsize::new(0);
-
-struct Filling;
-
-impl Filling {
-    fn new() -> Filling {
-        FILLING.fetch_add(1, Ordering::SeqCst);
-        Filling
-    }
-}
-
-impl Drop for Filling {
-    fn drop(&mut self) {
-        FILLING.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-pub fn let_go(old: std::sync::Weak<Engine>) {
-    let t0 = Instant::now();
-    while (old.strong_count() > 0 || FILLING.load(Ordering::SeqCst) > 0) && t0.elapsed().as_secs() < 60 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    ipc::log("info", format!("the last model let go of its memory after {:.1}s", t0.elapsed().as_secs_f64()));
-}
-
-fn warm_deep(engine: &std::sync::Weak<Engine>, on: Warming) {
-    let _filling = Filling::new();
-    let t0 = Instant::now();
-    let mut more = {
-        let Some(e) = engine.upgrade() else { return };
-        let Some(d) = &e.deep else { return };
-        let mut d = d.lock().unwrap_or_else(|p| p.into_inner());
-        crate::gmodel::warm_report_begin(d.to_warm());
-        let first: Vec<u32> = e.tok.bos.into_iter().chain(e.tok.special("<｜User｜>")).collect();
-        if let Err(e) = d.open_with(&first) {
-            ipc::log("error", format!("DeepSeek: {e}"));
-        }
-        d.fill_ram()
-    };
-    let _bar = WarmBar;
-    drop(on);
-    while let Some(ram) = more() {
-        if engine.strong_count() == 0 {
-            return;
-        }
-        crate::gmodel::warm_report_at(ram);
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
-    ipc::log("info", format!("memory filled with experts in {:.1}s", t0.elapsed().as_secs_f64()));
-}
-
 pub fn warm(engine: std::sync::Weak<Engine>) {
-    let on = Warming;
-    if engine.upgrade().map(|e| e.deep.is_some()).unwrap_or(false) {
-        return warm_deep(&engine, on);
-    }
-    let _on = on;
+    let _on = Warming;
     let t0 = std::time::Instant::now();
     let mut total = 0;
     let mac = cfg!(target_os = "macos");
@@ -624,12 +561,6 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
     let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
     let head = gguf::Gguf::open(&path)?;
     let tok = tokenizer::Tokenizer::from_gguf(&head)?;
-    if head.get("general.architecture").and_then(|v| v.as_str()) == Some(deepseek::ARCH) {
-        let probe = crate::hw::probe();
-        let (index, vram) = probe.compute_gpu().map(|g| (g.index, g.usable_vram_bytes())).unwrap_or((0, 0));
-        let deep = Deep::open(&path, index, vram, context, read_usage(&usage_path, deepseek::LAYERS, deepseek::NEXP), &tok, true)?;
-        return Ok((Engine { model: None, gpu: std::sync::Mutex::new(None), deep: Some(Mutex::new(deep)), tok, usage_path, turbo, slow: None }, used));
-    }
     let model = Arc::new(model::Model::load(Path::new(&path), threads)?);
     let mut slow = None;
     let gpu = if std::env::var("LMX_CPU").is_ok() {
@@ -684,14 +615,10 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
             }
         }
     };
-    Ok((Engine { model: Some(model), gpu: std::sync::Mutex::new(gpu), deep: None, tok, usage_path, turbo: active, slow }, used))
+    Ok((Engine { model: Some(model), gpu: std::sync::Mutex::new(gpu), tok, usage_path, turbo: active, slow }, used))
 }
 
 pub const PREFILL_SWAPS_PER_TOKEN: usize = 4;
-const PIECES: u64 = 2000;
-const HOLES: usize = 16;
-const TOO_FAR: usize = 1200;
-const MENDS: usize = 40;
 
 #[derive(Clone)]
 pub struct GenParams {
@@ -705,9 +632,7 @@ pub struct GenParams {
     pub act_first: bool,
     pub twice: bool,
     pub early: bool,
-    pub refused: Vec<String>,
     pub place: Option<std::path::PathBuf>,
-    pub made: Option<Vec<std::path::PathBuf>>,
     pub copy_ahead: bool,
     pub summary: bool,
     pub fold: bool,
@@ -716,15 +641,14 @@ pub struct GenParams {
     pub tool_schema: Option<String>,
     pub name: bool,
     pub real: bool,
-    pub form: Option<Arc<crate::form::Form>>,
 }
 
 impl GenParams {
     pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
         if effort == Effort::Off {
-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, tool_schema: None, name: false, real: false, form: None }
+            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, place: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, tool_schema: None, name: false, real: false }
         } else {
-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, tool_schema: None, name: false, real: false, form: None }
+            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, place: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, tool_schema: None, name: false, real: false }
         }
     }
 }
@@ -800,10 +724,7 @@ fn filled(id: &str, n: usize) -> Turn {
 }
 
 fn context_of(engine: &Engine) -> usize {
-    match &engine.deep {
-        Some(d) => d.lock().unwrap_or_else(|e| e.into_inner()).context(),
-        None => engine.gpu.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.max_t).unwrap_or(32768),
-    }
+    engine.gpu.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|st| st.model.max_t).unwrap_or(32768)
 }
 
 fn shorter(text: String, most: usize) -> String {
@@ -829,892 +750,6 @@ fn about_users(tok: &tokenizer::Tokenizer, ids: &[u32]) -> bool {
     let from = ["<｜User｜>", "<|im_start|>user\n", "<|user|>", "<|turn>user\n", "<|start|>user"].iter().filter_map(|m| tail.rfind(m).map(|i| i + m.len())).max().unwrap_or(0);
     let ask = tail[from..].rsplit("</tool_result>").next().unwrap_or("").to_lowercase();
     ask.split_whitespace().filter(|w| !w.contains(['/', '\\'])).any(|w| w.contains("user")) || ask.contains("用户")
-}
-
-const STUDY: usize = 400;
-
-fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize) -> Result<Turn, String> {
-    let tok = &engine.tok;
-    let start = Instant::now();
-    let mut d = deep.lock().unwrap_or_else(|e| e.into_inner());
-    d.lane(!params.real);
-    let turbo = !d.live.plain();
-    let limit = d.context();
-    let keep = spare(limit, params);
-    if ids.len() + least(limit, params) + keep > limit {
-        return if params.fold { Ok(filled(id, ids.len())) } else { Err(too_long(ids.len(), limit)) };
-    }
-    let max_tokens = params.max_tokens.min(limit - ids.len() - 8 - keep);
-    let flag = Arc::clone(cancel);
-    d.live.stop = Box::new(move || flag.load(Ordering::Relaxed));
-    d.live.tiers.calm(true);
-    let latin = {
-        let all = tok.decode(ids).to_lowercase();
-        !crate::leash::foreign(&all) && !["chinese", "japanese", "korean", "mandarin", "cantonese", "kanji", "hiragana", "katakana", "hangul", "translate", "translation", "every language", "all languages", "different languages"].iter().any(|w| all.contains(w))
-    };
-    let mut recasts = 0usize;
-    let mut stutters: Vec<usize> = Vec::new();
-    let (request, answered, goal, english) = {
-        let all = tok.decode(ids);
-        let said = |part: &str| part.split("<｜Assistant｜>").next().unwrap_or("").rsplit("</tool_result>").next().unwrap_or("").trim().to_string();
-        let parts: Vec<&str> = all.split("<｜User｜>").skip(1).collect();
-        let last = parts.iter().rev().map(|p| said(p)).find(|p| !p.is_empty()).unwrap_or_default();
-        ((last.len(), crate::leash::foreign(&last)), parts.last().map(|p| p.contains("</tool_result>")).unwrap_or(false), crate::leash::goal(&last), last.is_ascii() && last.to_lowercase().contains("word"))
-    };
-    let reused = d.prepare(ids)?;
-    ipc::send(&Json::obj().set("type", "gen_start").set("id", id).set("prompt_tokens", ids.len()).set("prefilled_tokens", reused));
-    let tell = |n: usize| ipc::send(&Json::obj().set("type", "gen_progress").set("id", id).set("read", n).set("total", ids.len()));
-    if ids.len() - reused > 32 {
-        tell(reused);
-    }
-    let split = if base_len > reused && base_len < ids.len() && !d.has_base(&ids[..base_len]) { base_len } else { reused };
-    d.live.whole = !answered && ids.len() - split >= STUDY;
-    let mut read = || -> Result<Vec<f32>, String> {
-        if split > reused {
-            d.read(&ids[reused..split], false, &mut |n| tell(reused + n))?;
-            d.mark(true)?;
-        }
-        d.read(&ids[split..], true, &mut |n| tell(split + n))
-    };
-    let first_logits = read();
-    d.live.whole = false;
-    let ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let first = Instant::now();
-    let had = d.live.tiers.reads.load(Ordering::Relaxed);
-    let fresh = || {
-        let mut o = Out::new(id, tok, params, ids);
-        o.said.extend(if o.thinking { o.think_start } else { o.think_end });
-        o
-    };
-    let mut out = fresh();
-    let mut cancelled = false;
-    let mut looks = 0;
-    let mut turns = 0;
-    match first_logits {
-        Err(e) if e == deepseek::STOPPED => cancelled = true,
-        Err(e) => return Err(e),
-        Ok(lg) => {
-            let stops: Vec<u32> = ["<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<｜begin▁of▁sentence｜>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
-            let marks: Vec<u32> = out.think_start.into_iter().chain(out.think_end).collect();
-            let ban: Vec<u32> = if params.no_tools { out.dsml.into_iter().collect() } else { Vec::new() };
-            let words = d.words.clone();
-            let writer = |lg: Vec<f32>| {
-                let mut w = deepseek::Writer::new(ids, lg, ban.clone(), deepseek::Dice::new(seed(&start)), turbo, stops.clone(), words.clone());
-                w.slowly = request.0 >= 1500;
-                w.latin = latin;
-                w
-            };
-            let open = lg.clone();
-            let mut lg = lg;
-            if !out.thinking && turbo {
-                if params.no_tools && params.form.is_some() {
-                    ["<", "</", " <", "\n<"].iter().map(|t| tok.encode(t)).filter(|t| t.len() == 1).for_each(|t| lg[t[0] as usize] = -1e9);
-                }
-                tok.encode("I").first().filter(|k| share_of(&open, **k) < 0.5).into_iter().for_each(|k| lg[*k as usize] = -1e9);
-            }
-            let mut w = writer(lg);
-            let aside = params.summary || about_users(tok, ids);
-            let mut firm = false;
-            let mut leads: Vec<u32> = Vec::new();
-            let (mut cut, mut rounds) = (usize::MAX, 0usize);
-            let (mut spun, mut spot, mut same) = (0usize, usize::MAX, 0usize);
-            let mut tried: Vec<u32> = Vec::new();
-            let mut backs = 0usize;
-            let (most, late) = (5usize, 3usize);
-            let mut inner = 0usize;
-            let mut renamed: Vec<(usize, u32)> = Vec::new();
-            let mut beside: Option<(String, String)> = None;
-            let mut turned = 0usize;
-            let mut holes: Vec<String> = Vec::new();
-            let mut avoid: Vec<String> = Vec::new();
-            let mut hidden = 0usize;
-            let mut mended: Vec<usize> = Vec::new();
-            let mut checked = 0usize;
-            let mut cuts: Vec<(usize, usize)> = Vec::new();
-            if !out.thinking {
-                w.stop_at(&marks);
-            }
-            while out.n < max_tokens {
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
-                }
-                if let Some(end) = out.think_end.filter(|_| params.think_limit > 0 && out.thinking && out.think_n >= params.think_limit) {
-                    w.force(end);
-                }
-                let body = out.call.as_ref().and_then(|c| crate::form::Form::body(c)).filter(|b| b.kind.is_some());
-                w.call(out.call.is_some(), body.as_ref().and_then(|b| b.kind.map(|k| (k, b.text))));
-                let twin = out.call.as_deref().and_then(crate::form::Form::twin);
-                let naming = out.call.as_deref().map(|c| c.ends_with(" invoke name=\"")).unwrap_or(false);
-                let bound = body.as_ref().and_then(|b| b.open()).map(|t| (t, 100.0));
-                let copy = bound.or_else(|| twin.filter(|_| params.twice).map(|(rest, done)| (rest, if done == 0 { 6.0 } else { 2.0 })));
-                w.vary(out.call.as_deref().map(crate::form::Form::newer).unwrap_or(false), !params.refused.is_empty() || params.twice, params.refused.iter().filter(|_| naming).flat_map(|n| (1..=n.len()).map(move |i| (&n[..i], 50.0))).chain(copy).filter_map(|(rest, much)| {
-                    let near = rest.char_indices().nth(40).map(|x| x.0).unwrap_or(rest.len());
-                    let mut first = Vec::new();
-                    tokenizer::encode_marked(tok, &rest[..near], &mut first);
-                    first.first().map(|k| (*k, much))
-                }).collect());
-                let told = body.as_ref().filter(|_| !w.filling()).and_then(|b| b.turns());
-                if turbo && out.call.is_some() && !w.filling() && (rounds >= 8 || w.full() || told.is_some()) {
-                    cuts.extend(told.map(|at| (out.calls.len(), at)));
-                    rounds = 0;
-                    w.pass(false);
-                    let mut list = Vec::new();
-                    tokenizer::encode_marked(tok, &crate::form::Form::end(out.call.as_deref().unwrap_or("")), &mut list);
-                    w.fill(list);
-                }
-                let far = turbo && goal > 0 && !answered && !aside && !out.thinking && out.call.is_none() && !w.building() && out.raw.split_whitespace().count() * 100 < goal * 85;
-                w.short = far;
-                w.avoid.clone_from(&avoid);
-                let got = w.next(&mut d.live, max_tokens - out.n)?;
-                if w.over {
-                    break;
-                }
-                for t in got {
-                    out.push(t);
-                }
-                if let Some(next) = params.form.as_ref().filter(|_| !w.filling()).zip(out.call.as_ref()).and_then(|(f, c)| f.next(c)) {
-                    let mut list = Vec::new();
-                    tokenizer::encode_marked(tok, &next, &mut list);
-                    w.fill(list);
-                }
-                if !turbo && !out.thinking {
-                    w.stop_at(&marks);
-                }
-                let dodge = turbo && !firm && !aside && leads.is_empty() && out.dodges();
-                if dodge {
-                    firm = out.lead().map(|k| share_of(&open, k) >= 0.6).unwrap_or(true);
-                }
-                let plans = !aside && leads.len() < 6 && params.no_tools && params.form.is_some() && out.quiet && !out.thinking && out.call.is_none() && out.n <= 60 && crate::leash::plans(&out.raw);
-                let notes = plans || !aside && leads.len() < 4 && out.notes();
-                if notes || !aside && leads.len() < 2 && (out.strays(params.plain) || turbo && params.early && out.boasts() || dodge && !firm) {
-                    leads.extend(out.lead());
-                    out = fresh();
-                    redo(id);
-                    let from = d.prepare(ids)?;
-                    let mut lg = match d.read(&ids[from..], true, &mut |_| {}) {
-                        Err(e) if e == deepseek::STOPPED => {
-                            cancelled = true;
-                            break;
-                        }
-                        r => r?,
-                    };
-                    leads.iter().for_each(|t| lg[*t as usize] = -1e9);
-                    w = writer(lg);
-                }
-                if !turbo {
-                    let start = fresh().said.len();
-                    let loud = Some(()).filter(|_| out.quiet && !out.thinking && !aside && out.call.is_none() && renamed.len() < 12).and_then(|_| {
-                        let at = crate::leash::guesses(&out.raw, params.form.is_some() && !params.no_tools).or_else(|| crate::leash::meta(&out.raw))?;
-                        out.spots.iter().rev().find(|s| s.1 <= at).map(|s| s.0)
-                    });
-                    let Some(keep) = loud.filter(|k| *k >= start && *k < out.said.len()) else { continue };
-                    renamed.push((keep, out.said[keep]));
-                    let kept = out.said[start..keep].to_vec();
-                    let mut o = fresh();
-                    o.mute = true;
-                    kept.iter().for_each(|t| o.push(*t));
-                    o.flush();
-                    o.mute = false;
-                    o.told = o.n;
-                    o.again();
-                    out = o;
-                    ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", crate::leash::mended(&out.raw, false)).set("count", 0usize).set("think", false).set("redo", true));
-                    let all = [ids, &kept].concat();
-                    let from = d.prepare(&all)?;
-                    let mut lg = match d.read(&all[from..], true, &mut |_| {}) {
-                        Err(e) if e == deepseek::STOPPED => {
-                            cancelled = true;
-                            break;
-                        }
-                        r => r?,
-                    };
-                    renamed.iter().filter(|r| r.0 == keep).for_each(|r| lg[r.1 as usize] = -1e9);
-                    w = writer(lg);
-                    w.resume(&kept, 0, 0);
-                    w.stop_at(&marks);
-                    continue;
-                }
-                let body_open = out.call.as_ref().and_then(|c| crate::form::Form::body(c)).map(|b| b.kind.is_some()).unwrap_or(false);
-                let given = fresh().said.len();
-                if let Some((keep, len)) = w.rambles().filter(|_| !far).and_then(|at| out.spots.iter().find(|s| s.0 >= given + at).copied()).filter(|s| s.0 < out.said.len() && !out.thinking && out.call.is_none()).or_else(|| Some(()).filter(|_| spun < SPINS && !far && spun >= late && !w.building()).and_then(|_| out.retold(if spun > 0 { spot } else { 0 })).filter(|s| s.0 > given)).or_else(|| Some(()).filter(|_| spun < SPINS && !far && spun >= late && !w.building()).and_then(|_| out.closing()).filter(|s| s.0 > given)).filter(|_| !aside).or_else(|| out.copied()).map(|s| out.line_start(s, given)) {
-                    let kept = out.said[given.min(keep)..keep].to_vec();
-                    let text = crate::leash::mended(&out.raw[..len], false);
-                    let mut o = fresh();
-                    o.mute = true;
-                    kept.iter().for_each(|t| o.push(*t));
-                    o.flush();
-                    o.mute = false;
-                    out = o;
-                    ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", text).set("count", 0usize).set("think", false).set("redo", true));
-                    d.prepare(&[ids, &kept].concat())?;
-                    break;
-                }
-                let ring = (!aside && !w.building()).then(|| out.rounds()).flatten().map(|s| out.line_start(s, given)).filter(|s| s.0 > given && spun < SPINS);
-                let again = ring.map(|s| spot != usize::MAX && s.1 <= spot + 160).unwrap_or(false);
-                if ring.is_some() {
-                    same = if again { same + 1 } else { 0 };
-                    if same == MEANT {
-                        spun = SPINS;
-                    }
-                }
-                if ring.filter(|s| !far && spun < SPINS && (backs >= most || out.raw.len() - s.1 > FAR)).is_some() {
-                    break;
-                }
-                if let Some((keep, len)) = ring.filter(|_| spun < SPINS) {
-                    backs += 1;
-                    spun += 1;
-                    spot = len;
-                    let lead = out.said[keep];
-                    let mut kept = out.said[given.min(keep)..keep].to_vec();
-                    if out.raw[..len].ends_with('\n') {
-                        tried.push(lead);
-                    } else {
-                        tried.clear();
-                        kept.extend(tok.encode("\n\n"));
-                    }
-                    let mut o = fresh();
-                    o.mute = true;
-                    kept.iter().for_each(|t| o.push(*t));
-                    o.flush();
-                    o.mute = false;
-                    out = o;
-                    ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", crate::leash::mended(&out.raw, false)).set("count", 0usize).set("think", false).set("redo", true));
-                    let all = [ids, &kept].concat();
-                    let from = d.prepare(&all)?;
-                    let near = from.max(all.len().saturating_sub(CLOSE));
-                    let lg = if near > from { d.read(&all[from..near], false, &mut |_| {}) } else { Ok(Vec::new()) };
-                    let lg = lg.and_then(|_| d.read(&all[near..], true, &mut |_| {}));
-                    let mut lg = match lg {
-                        Err(e) if e == deepseek::STOPPED => {
-                            cancelled = true;
-                            break;
-                        }
-                        r => r?,
-                    };
-                    tried.iter().for_each(|t| lg[*t as usize] = -1e9);
-                    w = writer(lg);
-                    w.resume(&kept, 0, 0);
-                    w.careful(if again { REAL } else { REAL / 4 });
-                    if !out.thinking {
-                        w.stop_at(&marks);
-                    }
-                    continue;
-                }
-                let turning = w.circle().filter(|_| !out.thinking && (out.call.is_none() || body_open));
-                if !aside && !out.thinking && out.call.is_none() && out.calls.is_empty() && out.raw.ends_with(['.', ':', '!', '?', '\n']) {
-                    let fixed = crate::leash::mended(&out.raw, false);
-                    if out.raw.len() - fixed.len().min(out.raw.len()) > hidden {
-                        hidden = out.raw.len() - fixed.len();
-                        out.flush();
-                        ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", fixed).set("count", 0usize).set("think", false).set("redo", true));
-                    }
-                }
-                let code = (!out.thinking && !aside && w.building()).then(|| {
-                    let text = match out.call.as_deref() {
-                        Some(c) => crate::form::Form::body(c).filter(|b| b.kind.is_some()).map(|b| b.text).unwrap_or(""),
-                        None => out.raw.rfind("```").and_then(|i| out.raw[i..].split_once('\n')).map(|x| x.1).unwrap_or(""),
-                    };
-                    crate::leash::script(text)
-                });
-                let turning = turning.filter(|_| out.call.is_some() || code.map(|c| c.is_empty() || crate::leash::laps(c)).unwrap_or(true));
-                let climbs = code.and_then(crate::leash::ladder);
-                if climbs.is_some() && renamed.len() >= RENAMES + out.raw.len() / 1000 {
-                    rounds = 8;
-                }
-                let climbs = climbs.filter(|_| renamed.len() < RENAMES + out.raw.len() / 1000).map(|n| given + w.above(n));
-                let twice = code.and_then(|script| {
-                    match out.call.as_deref().and_then(crate::form::Form::target).zip(params.place.as_ref()) {
-                        Some(((path, old), place)) => {
-                            if beside.as_ref().map(|b| b.0 != path).unwrap_or(true) {
-                                let p = tools::resolve(&tools::AgentCfg::new(place.clone()), path);
-                                beside = Some((path.to_string(), std::fs::read_to_string(p).map(|t| crate::leash::around(&t, old)).unwrap_or_default()));
-                            }
-                            let own = beside.as_ref().map(|b| b.1.as_str()).unwrap_or("");
-                            crate::leash::declared(&format!("{own}{script}"))
-                        }
-                        None => crate::leash::declared(script),
-                    }
-                }).filter(|_| renamed.len() < RENAMES);
-                let outline = Some(()).filter(|_| !out.thinking && !aside && out.call.is_none() && out.quiet && holes.iter().filter(|h| h.as_str() == "outline").count() < 2).and_then(|_| {
-                    let marks: Vec<usize> = out.raw.match_indices("```").map(|m| m.0).collect();
-                    let even = marks.len() % 2 == 0;
-                    let a = marks[marks.len().checked_sub(if even { 2 } else { 1 })?];
-                    let b = if even { marks[marks.len() - 1] } else { out.raw.len() };
-                    if b - a >= request.0 || out.raw.len() - b > 60 {
-                        return None;
-                    }
-                    let page = &out.raw[a + 3..b];
-                    let left_out = crate::leash::unfinished(page).map(|u| u.2 == "hollow").unwrap_or(false) || crate::leash::elided(page).is_some() || crate::leash::lifeless(page).is_some() || !even && crate::leash::chatter(page);
-                    if !left_out && !(!request.1 && crate::leash::foreign(page)) && !(even && crate::leash::balks(&out.raw).is_some()) {
-                        return None;
-                    }
-                    let (a, again) = match out.raw[..a].find(crate::leash::FULL.trim_end()) {
-                        Some(i) => (i, crate::leash::WHOLE),
-                        None => (a, crate::leash::FULL),
-                    };
-                    let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= a).copied()?;
-                    let gap = if a == 0 || out.raw[..a].ends_with("\n\n") { "" } else { "\n\n" };
-                    let tongue = page.lines().next().unwrap_or("").trim();
-                    (keep >= given).then(|| (keep, format!("{}{gap}{}```{tongue}\n", &out.raw[len..a], again), "outline".to_string()))
-                });
-                let reopen = Some(()).filter(|_| outline.is_none() && !out.thinking && !aside && out.call.is_none() && !w.building() && out.quiet && holes.iter().filter(|h| h.as_str() == "reopen").count() < 3).and_then(|_| {
-                    let marks: Vec<usize> = out.raw.match_indices("```").map(|m| m.0).collect();
-                    if marks.len() < 2 || marks.len() % 2 == 1 {
-                        return None;
-                    }
-                    let (a, b) = (marks[marks.len() - 2], marks[marks.len() - 1]);
-                    let block = &out.raw[a..b];
-                    if block.len() >= request.0 || out.raw.len() - b > 40 || !block.contains("</html>") {
-                        return None;
-                    }
-                    crate::leash::balks(&out.raw)?;
-                    let (at, text) = match block.rfind("</script") {
-                        Some(i) => (a + block[..i].trim_end().len(), "\n\n// ".to_string()),
-                        None => (a + block.rfind("</body")?, "<script".to_string()),
-                    };
-                    let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                    (keep > given).then(|| (keep, format!("{}{text}", &out.raw[len..at]), "reopen".to_string()))
-                });
-                let brood = Some(()).filter(|_| outline.is_none() && reopen.is_none() && !out.thinking && !aside && out.call.is_none() && !w.building() && out.quiet).and_then(|_| {
-                    let marks: Vec<usize> = out.raw.match_indices("```").map(|m| m.0).collect();
-                    if marks.len() < 2 || marks.len() % 2 == 1 || marks[marks.len() - 1] - marks[marks.len() - 2] < 300 {
-                        return None;
-                    }
-                    let from = marks[marks.len() - 1] + 3;
-                    let (at, _) = crate::leash::slip(&out.raw[from..], false, false)?;
-                    let block = &out.raw[marks[marks.len() - 2]..marks[marks.len() - 1]];
-                    if !block.contains("</html>") && !holes.iter().any(|h| h == "balk") {
-                        return None;
-                    }
-                    Some(from + at)
-                });
-                let aloud = Some(()).filter(|_| !out.thinking && !aside && out.call.is_none() && !w.building() && out.raw.split_whitespace().count() >= 25).and_then(|_| crate::leash::meta(&out.raw));
-                let flat = !out.thinking && !aside && out.call.is_none() && !w.building() && !w.filling() && out.quiet;
-                let just = flat && {
-                    let mut low = out.raw.len().saturating_sub(14);
-                    while !out.raw.is_char_boundary(low) {
-                        low += 1;
-                    }
-                    out.raw[low..].contains(['.', ';', '!', '?', '\n', '\u{2014}', '|', '`'])
-                };
-                let told = Some(()).filter(|_| just).and_then(|_| crate::leash::retread(&out.raw));
-                let row = Some(()).filter(|_| just && told.is_none()).and_then(|_| crate::leash::rowed(&out.raw));
-                let block = Some(()).filter(|_| just).and_then(|_| crate::leash::redrawn(&out.raw));
-                let often = |name: &str| holes.iter().filter(|h| h.as_str() == name).count();
-                let (told, over) = if often("retread") == 0 { (told, None) } else { (None, told) };
-                let (row, last) = if often("row") == 0 { (row, None) } else { (None, row) };
-                let close = |at: usize, dot: bool, next: &str, name: &str| -> Option<(usize, String, String)> {
-                    let end = out.raw[..at].trim_end().len();
-                    let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= end).copied()?;
-                    let line = &out.raw[out.raw[..end].rfind('\n').map(|i| i + 1).unwrap_or(0)..end];
-                    let bold = if line.matches("**").count() % 2 == 1 { "**" } else { "" };
-                    (keep > given).then(|| (keep, format!("{}{bold}{}{next}", &out.raw[len..end], if dot { "." } else { "" }), name.to_string()))
-                };
-                let retread = told.and_then(|(at, dot)| close(at, dot, "\n\n", "retread")).or_else(|| row.and_then(|at| close(at, false, "\n\n", "row")));
-                let chain = Some(()).filter(|_| flat && often("chain") < 8).and_then(|_| {
-                    let at = crate::leash::chained(&out.raw)?;
-                    let end = out.raw[..at].trim_end().len();
-                    let line = &out.raw[out.raw[..end].rfind('\n').map(|i| i + 1).unwrap_or(0)..end];
-                    let shut = if line.trim_start().starts_with('|') {
-                        " |"
-                    } else if line.matches('(').count() > line.matches(')').count() {
-                        ")."
-                    } else {
-                        "."
-                    };
-                    close(at, false, shut, "chain")
-                });
-                let ended = over.map(|o| o.0).or(last).or(block);
-                let extra = Some(()).filter(|_| !out.thinking && !aside && out.call.is_none() && out.quiet && outline.is_none() && reopen.is_none()).and_then(|_| crate::leash::padded(&out.raw));
-                let same = brood.or(aloud).or(extra).or(ended);
-                let loud = Some(()).filter(|_| far && !w.filling()).and_then(|_| crate::leash::guesses(&out.raw, false));
-                let tries = often("onward") + often("retread");
-                let lead = if tries > 0 && english { format!("\n\n{}", crate::leash::LEADS[tries % crate::leash::LEADS.len()]) } else { "\n\n".to_string() };
-                let onward = same.or(loud).filter(|_| far && often("onward") < 14).and_then(|at| close(at, over.map(|o| o.1).unwrap_or(false), &lead, "onward"));
-                let same = same.filter(|_| onward.is_none());
-                let mutter = Some(()).filter(|_| same.is_none() && !out.thinking && !aside && out.call.is_none() && !w.building() && renamed.len() < RENAMES).and_then(|_| crate::leash::mutters(&out.raw).or_else(|| crate::leash::guesses(&out.raw, params.form.is_some() && !params.no_tools).filter(|_| out.quiet))).and_then(|at| {
-                    let (keep, _) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                    (keep > given).then_some((keep, 0.0))
-                });
-                let balk = Some(()).filter(|_| same.is_none() && !out.thinking && !aside && out.call.is_none() && !w.building() && !w.filling()).and_then(|_| crate::leash::balks(&out.raw)).and_then(|from| {
-                    let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= from).copied()?;
-                    let fixes = holes.iter().filter(|h| h.as_str() == "balk").count();
-                    let rich = out.raw[..len].split_whitespace().count() >= 14;
-                    if keep <= given {
-                        return None;
-                    }
-                    let gap = if out.raw[..len].ends_with("\n\n") { "" } else { "\n\n" };
-                    let fence = out.raw[..len].match_indices("```").map(|m| m.0).collect::<Vec<_>>();
-                    let tongue = match fence[..] {
-                        [.., a, _] if fence.len() % 2 == 0 => format!("```{}\n", out.raw[a + 3..].split('\n').next().unwrap_or("").trim()),
-                        _ => String::new(),
-                    };
-                    Some((keep, if rich && fixes == 0 { format!("{gap}{}{tongue}", crate::leash::AGAIN) } else { String::new() }))
-                });
-                if let Some(len) = same {
-                    if let Some((keep, _)) = out.spots.iter().rev().find(|s| s.1 <= len).copied() {
-                        let kept = out.said[given.min(keep)..keep].to_vec();
-                        let text = crate::leash::mended(out.raw[..len].trim_end(), true) + if over.map(|o| o.1).unwrap_or(false) { "." } else { "" };
-                        let mut o = fresh();
-                        o.mute = true;
-                        kept.iter().for_each(|t| o.push(*t));
-                        o.flush();
-                        o.mute = false;
-                        out = o;
-                        ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", text).set("count", 0usize).set("think", false).set("redo", true));
-                        d.prepare(&[ids, &kept].concat())?;
-                        break;
-                    }
-                }
-                let piece = out.call.as_deref().and_then(crate::form::Form::rewrites).zip(params.made.as_ref()).zip(params.place.as_ref()).and_then(|((path, made), place)| {
-                    let p = tools::resolve(&tools::AgentCfg::new(place.clone()), path);
-                    let big = std::fs::metadata(&p).map(|m| m.is_file() && m.len() >= PIECES).unwrap_or(false);
-                    let own = made.contains(&p);
-                    if !big || turned >= if own { 3 } else { 1 } {
-                        return None;
-                    }
-                    let mut text = String::new();
-                    let mut at = None;
-                    for (i, t) in out.said.iter().enumerate().skip(given) {
-                        text.push_str(&tok.decode(&[*t]));
-                        if text.ends_with(" invoke name=\"") {
-                            at = Some(i + 1);
-                        }
-                    }
-                    at.map(|i| (i, if own { 1e9 } else { 3.0 }))
-                });
-                let leaf: Option<(String, usize)> = Some(()).filter(|_| !out.thinking && !aside && w.building()).and_then(|_| match out.call.as_deref() {
-                    Some(c) => {
-                        let b = crate::form::Form::body(c).filter(|b| b.whole)?;
-                        let kind = b.kind?;
-                        Some((format!("{kind}\n{}", b.text), kind.len() + 1))
-                    }
-                    None => Some((out.raw[out.raw.rfind("```")? + 3..].to_string(), 0)),
-                });
-                let place = |at: usize| -> Option<(usize, String)> {
-                    let (page, skip) = leaf.as_ref()?;
-                    if out.call.is_none() {
-                        let at = out.raw.len() - page.len() + at;
-                        let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                        return (keep > given).then(|| (keep, out.raw[len..at].to_string()));
-                    }
-                    let want = page.len() - at.max(*skip);
-                    let (mut i, mut s) = (out.said.len(), String::new());
-                    while s.len() < want {
-                        if i <= given {
-                            return None;
-                        }
-                        i = i.saturating_sub(8).max(given);
-                        s = tok.decode(&out.said[i..]);
-                    }
-                    while i + 1 < out.said.len() {
-                        let less = tok.decode(&out.said[i + 1..]);
-                        if less.len() < want {
-                            break;
-                        }
-                        i += 1;
-                        s = less;
-                    }
-                    s.get(..s.len() - want).filter(|_| i > given).map(|r| (i, r.to_string()))
-                };
-                let hole = Some(()).filter(|_| !out.thinking && !aside && holes.len() < HOLES).and_then(|_| {
-                    let text = match out.call.as_deref() {
-                        Some(c) => crate::form::Form::body(c)?.text,
-                        None => out.raw.rfind("```").and_then(|i| out.raw[i..].split_once('\n')).map(|x| x.1)?,
-                    };
-                    let tail = text.trim_end();
-                    if !tail.ends_with("</script>") && !tail.ends_with("</script") {
-                        return None;
-                    }
-                    let body = &tail[..tail.rfind("</script")?];
-                    let (head, code) = body[body.rfind("<script")?..].split_once('>')?;
-                    if ["src=", "importmap", "json"].iter().any(|k| head.contains(k)) {
-                        return None;
-                    }
-                    let hollow = crate::leash::hollow(code) && holes.iter().filter(|h| h.as_str() == "hollow").count() < 3;
-                    let name = if hollow { "hollow".to_string() } else { crate::leash::missing(code).filter(|n| !holes.contains(n))? };
-                    let before = &body[..body.rfind("<script")?];
-                    if ["function ", "const ", "let ", "var ", "class "].iter().any(|k| before.contains(&format!("{k}{name}"))) {
-                        return None;
-                    }
-                    let mut at = out.said.len();
-                    let mut last = String::new();
-                    while at > given && !last.contains("</") {
-                        at -= 1;
-                        last = tok.decode(&out.said[at..]);
-                        if last.len() > 60 {
-                            return None;
-                        }
-                    }
-                    let before = last.split("</").next().unwrap_or("").to_string();
-                    let text = if hollow { format!("{before}\n\n// ---------- 1. ") } else { format!("{before}\nfunction {name}(") };
-                    Some((at, text, name))
-                }).or_else(|| {
-                    let page = &leaf.as_ref().filter(|_| holes.len() < HOLES)?.0;
-                    let (at, tag, id) = crate::leash::absent(page)?;
-                    if holes.contains(&id) {
-                        return None;
-                    }
-                    let (keep, rest) = place(at)?;
-                    Some((keep, format!("{rest}<{tag} id=\"{id}\""), id))
-                }).or_else(|| {
-                    if out.thinking || aside || out.call.is_some() || holes.len() >= HOLES || holes.iter().filter(|h| h.as_str() == "hollow").count() >= 3 {
-                        return None;
-                    }
-                    let marks: Vec<usize> = out.raw.match_indices("```").map(|m| m.0).collect();
-                    let base = marks[if marks.len() % 2 == 1 { marks.len().checked_sub(1)? } else { marks.len().checked_sub(2)? }] + 3;
-                    let (at, text, name) = crate::leash::unfinished(&out.raw[base..])?;
-                    if name != "hollow" && holes.contains(&name) {
-                        return None;
-                    }
-                    let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= base + at).copied()?;
-                    (keep > given).then(|| (keep, format!("{}{text}", &out.raw[len..base + at]), name))
-                }).or_else(|| {
-                    if out.thinking || aside || out.call.is_some() || holes.len() >= HOLES || holes.iter().filter(|h| h.as_str() == "cutoff").count() >= 2 {
-                        return None;
-                    }
-                    let (at, text) = crate::leash::cutoff(&out.raw)?;
-                    let (at, text) = if holes.iter().any(|h| h == "cutoff") { crate::leash::closers(&out.raw).unwrap_or((at, text)) } else { (at, text) };
-                    let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                    (keep > given).then(|| (keep, format!("{}{text}", &out.raw[len..at]), "cutoff".to_string()))
-                }).or_else(|| {
-                    let page = &leaf.as_ref().filter(|_| out.call.is_some() && holes.len() < HOLES)?.0;
-                    let (at, text, name) = crate::leash::unfinished(page).filter(|u| !holes.contains(&u.2))?;
-                    let (keep, rest) = place(at)?;
-                    Some((keep, format!("{rest}{text}"), name))
-                }).or_else(|| {
-                    let page = &leaf.as_ref().filter(|_| holes.iter().filter(|h| h.as_str() == "lifeless").count() < 2)?.0;
-                    if let Some((at, text)) = crate::leash::endless(page) {
-                        let (keep, rest) = place(at)?;
-                        return Some((keep, format!("{rest}{text}"), format!("list {keep}")));
-                    }
-                    let (keep, rest) = place(crate::leash::lifeless(page)?)?;
-                    Some((keep, format!("{rest}<script"), "lifeless".to_string()))
-                }).or_else(|| {
-                    let page = &leaf.as_ref().filter(|_| holes.len() < HOLES)?.0;
-                    let set = |at: usize, text: String, name: String| -> Option<(usize, String, String)> {
-                        let (keep, rest) = place(at).filter(|_| !holes.contains(&name))?;
-                        Some((keep, format!("{rest}{text}"), name))
-                    };
-                    crate::leash::unclosed(page).and_then(|at| set(at, "]".to_string(), format!("bracket {}", given + at)))
-                        .or_else(|| crate::leash::commaless(page).and_then(|at| set(at, ",".to_string(), format!("comma {}", given + at))))
-                        .or_else(|| crate::leash::short(page).and_then(|(at, text)| set(at, text, format!("round {}", given + at))))
-                        .or_else(|| crate::leash::wrong_closer(page, page.split('\n').next().unwrap_or("").trim()).and_then(|(at, text)| set(at, text, format!("closer {}", given + at))))
-                        .or_else(|| crate::leash::one_liner(page, page.split('\n').next().unwrap_or("").trim()).and_then(|(at, text)| set(at, text, format!("line {}", given + at))))
-                        .or_else(|| crate::leash::slashed(page, page.split('\n').next().unwrap_or("").trim()).and_then(|(at, text)| set(at, text, format!("dollar {}", given + at))))
-                        .or_else(|| crate::leash::flat_body(page, page.split('\n').next().unwrap_or("").trim()).and_then(|(at, text)| set(at, text, format!("indent {}", given + at))))
-                        .or_else(|| crate::leash::listed_again(page).and_then(|(at, text)| set(at, text, format!("entry {}", given + at))))
-                        .or_else(|| crate::leash::unmade(page).and_then(|(at, name)| set(at, format!("const {name} = "), format!("made {name}"))))
-                        .or_else(|| crate::leash::keyed(page).and_then(|(at, text)| set(at, text, format!("key {}", given + at))))
-                        .or_else(|| crate::leash::misnamed(page).and_then(|(at, right, wrong)| set(at, right, format!("name {wrong} at {at}"))))
-                        .or_else(|| crate::leash::slanted(page).and_then(|(at, brace)| set(at, brace, format!("brace {}", given + at))))
-                        .or_else(|| crate::leash::stalls(page).and_then(|(at, text, f)| set(at, text, format!("loop {f}"))))
-                });
-                let ends = code.map(|c| c.len()).filter(|n| *n != checked && code.map(|c| c.ends_with('\n') || c.trim_end_matches([' ', '\t']).ends_with('\n')).unwrap_or(false));
-                let loose = match out.call.as_deref() {
-                    Some(c) => crate::form::Form::body(c).and_then(|b| b.kind).map(|k| ["js", "jsx", "html", "vue", "svg"].contains(&k)).unwrap_or(false),
-                    None => out.raw.rfind("```").and_then(|i| out.raw[i + 3..].split_once('\n')).map(|x| ["js", "javascript", "jsx", "node", "html", "vue", "svelte", ""].contains(&x.0.trim().to_lowercase().as_str())).unwrap_or(false),
-                };
-                let fault = ends.and_then(|n| {
-                    checked = n;
-                    let c = code?;
-                    if !loose {
-                        return None;
-                    }
-                    crate::leash::stray(&c[..c.rfind('\n')? + 1])
-                }).map(|(n, name)| (given + w.above(n), name)).filter(|f| mended.iter().filter(|m| **m == f.0).count() < 2 && mended.len() < MENDS);
-                let fault = fault.or_else(|| {
-                    let page = &leaf.as_ref().filter(|_| mended.len() < MENDS)?.0;
-                    let (keep, _) = place(crate::leash::botched(page, loose)?)?;
-                    (mended.iter().filter(|m| **m == keep).count() < 2).then(|| (keep, "what this line needs".to_string()))
-                });
-                let redo_from = fault.as_ref().map(|f| f.0);
-                let relist = Some(()).filter(|_| !out.thinking && !aside && out.call.is_none() && !w.building() && renamed.len() < RENAMES).and_then(|_| {
-                    let at = crate::leash::relisted(&out.raw)?;
-                    let (keep, _) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                    (keep > given).then_some((keep, 0.0))
-                });
-                let retelling = Some(()).filter(|_| !out.thinking && !aside && out.call.is_none() && w.building() && renamed.len() < RENAMES).and_then(|_| {
-                    let base = out.raw.rfind("```")? + 3;
-                    let at = base + crate::leash::restated(&out.raw[base..])?;
-                    let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                    (at - len < 12 && keep > given).then_some((keep, 0.0))
-                });
-                let stutter = Some(()).filter(|_| !out.thinking && !aside && out.call.is_none() && renamed.len() < RENAMES).and_then(|_| w.stutter()).map(|at| {
-                    let line = out.raw.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                    let before = stutters.iter().filter(|s| **s >= line).count();
-                    stutters.push(out.raw.len());
-                    let back = if before == 0 || w.building() { None } else if before == 1 { Some(crate::leash::sentence(&out.raw[..out.raw.len().saturating_sub(2).max(line)])) } else { Some(line) };
-                    let spot = back.and_then(|b| out.spots.iter().rev().find(|s| s.1 <= b).copied()).filter(|s| s.0 > given && mended.iter().filter(|m| **m == s.0).count() < 2);
-                    spot.map(|s| (s.0, -2.0)).unwrap_or((given + at, 0.0))
-                });
-                let mut shut = None;
-                let doubled = Some(()).filter(|_| (w.styled() || out.call.is_none() && w.building()) && !out.thinking && !aside && renamed.len() < RENAMES + out.raw.len() / 1000).and_then(|_| {
-                    let text = match out.call.as_deref() {
-                        Some(c) => crate::form::Form::body(c)?.text,
-                        None => out.raw.rfind("```").and_then(|i| out.raw[i..].split_once('\n')).filter(|x| x.1.contains("<style") || ["css", "scss", "less"].contains(&x.0.trim_start_matches('`').trim())).map(|x| x.1)?,
-                    };
-                    if out.call.is_none() {
-                        let at = out.raw.len() - text.len() + crate::leash::recast(text)?;
-                        let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                        if keep > given {
-                            recasts += 1;
-                            if recasts % 3 == 0 && text.contains("<style") {
-                                shut = Some((keep, format!("{}</style>\n", &out.raw[len..at]), "style".to_string()));
-                            }
-                        }
-                        return (keep > given).then_some((keep, 0.0));
-                    }
-                    crate::leash::restyled(text).then(|| (given + w.worded(), 0.0))
-                }).or_else(|| {
-                    let page = &leaf.as_ref().filter(|p| renamed.len() < RENAMES + p.0.len() / 1000)?.0;
-                    let at = crate::leash::astray(page).or_else(|| crate::leash::elided(page)).or_else(|| crate::leash::echoed(page)).or_else(|| crate::leash::mumbles(page)).or_else(|| crate::leash::reset(page)).or_else(|| crate::leash::anew(page)).or_else(|| crate::leash::stale(page)).or_else(|| crate::leash::retitled(page)).or_else(|| crate::leash::twin(page)).or_else(|| crate::leash::cloned(page)).or_else(|| crate::leash::remade(page)).or_else(|| crate::leash::relived(page)).or_else(|| crate::leash::kin(page)).or_else(|| crate::leash::idle(page)).or_else(|| crate::leash::lazy(page)).or_else(|| crate::leash::fetched(page)).or_else(|| crate::leash::knotted(page, page.split('\n').next().unwrap_or("").trim())).or_else(|| crate::leash::again_block(page)).or_else(|| crate::leash::asked_again(page)).or_else(|| crate::leash::worn_line(page)).or_else(|| crate::leash::listed_word(page, page.split('\n').next().unwrap_or("").trim())).or_else(|| crate::leash::piped(page, page.split('\n').next().unwrap_or("").trim()))?;
-                    let (keep, _) = place(at)?;
-                    let near = renamed.iter().filter(|r| r.0 + 3 >= keep && r.0 <= keep + 3).count();
-                    if near >= if page[at..].trim_start().starts_with(['}', ')', ']']) { 1 } else { 4 } {
-                        return None;
-                    }
-                    (keep > given).then_some((keep, 0.0))
-                });
-                let loose = Some(()).filter(|_| !out.thinking && !aside && out.call.is_none() && params.form.is_some() && !params.no_tools && often("call") < 4).and_then(|_| {
-                    let at = crate::leash::loose(&out.raw)?;
-                    let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                    (keep >= given).then(|| (keep, format!("{}<{}", &out.raw[len..at], tokenizer::DSML), "call".to_string()))
-                });
-                let hole = loose.or(outline).or(shut).or(reopen).or(hole).or(chain).or(onward).or(retread).or_else(|| balk.as_ref().filter(|b| !b.1.is_empty()).map(|b| (b.0, b.1.clone(), "balk".to_string())));
-                let balk = balk.filter(|b| b.1.is_empty() && renamed.len() < RENAMES).map(|b| (b.0, 0.0));
-                let shard = Some(()).filter(|_| params.form.is_some() && !out.thinking && !aside && out.call.is_none() && !w.building() && renamed.len() < RENAMES).and_then(|_| {
-                    let at = crate::leash::tagged(&out.raw).or_else(|| Some(()).filter(|_| params.no_tools).and_then(|_| crate::leash::loose(&out.raw)))?;
-                    let (keep, _) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
-                    (keep > given).then_some((keep, 0.0))
-                });
-                let jump = shard.or(hole.as_ref().map(|h| (h.0, -1.0))).or(balk).or(mutter).or(redo_from.map(|at| (at, -2.0))).or(piece).or(stutter).or(relist).or(retelling).or(doubled).or(climbs.map(|at| (at, 0.0))).or_else(|| twice.map(|word| {
-                    let (line, name) = w.named(word);
-                    let used = renamed.iter().filter(|r| r.0 == given + name).count();
-                    (given + if used < 3 { name } else { line }, 0.0)
-                }));
-                let jump = jump.filter(|j| out.call.is_some() || !w.building() || out.said.len().saturating_sub(j.0) < TOO_FAR);
-                if let Some((keep, cost)) = jump {
-                    let anew = cost < 0.0 && hole.as_ref().map(|h| h.2 == "outline" || h.2 == "call").unwrap_or(false);
-                    if (keep > given || anew && keep == given) && keep < out.said.len() {
-                        let again = out.said.len() - keep;
-                        if cost < -1.5 {
-                            mended.push(keep);
-                        } else if let Some(h) = hole.as_ref().filter(|_| cost < 0.0) {
-                            holes.push(h.2.clone());
-                            if far && (h.2 == "onward" || h.2 == "retread") {
-                                avoid = crate::leash::openings(&out.raw);
-                            }
-                        } else if cost > 0.0 {
-                            turned += 1;
-                        } else {
-                            renamed.push((keep, out.said[keep]));
-                        }
-                        let kept = out.said[given..keep].to_vec();
-                        let mut o = fresh();
-                        o.mute = true;
-                        kept.iter().for_each(|t| o.push(*t));
-                        o.flush();
-                        o.mute = false;
-                        o.call_sent = o.call.as_ref().map(|c| c.len()).unwrap_or(0);
-                        o.told = o.n;
-                        o.again();
-                        out = o;
-                        if out.call.is_none() {
-                            ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", crate::leash::mended(&out.raw, false)).set("count", 0usize).set("think", false).set("redo", true));
-                        }
-                        let all = [ids, &kept].concat();
-                        let from = d.prepare(&all)?;
-                        let mut lg = match d.read(&all[from..], true, &mut |_| {}) {
-                            Err(e) if e == deepseek::STOPPED => {
-                                cancelled = true;
-                                break;
-                            }
-                            r => r?,
-                        };
-                        renamed.iter().filter(|r| r.0 == keep).for_each(|r| lg[r.1 as usize] = -1e9);
-                        if cost > 0.0 {
-                            (1..="write".len()).map(|i| tok.encode(&"write"[..i])).filter(|t| t.len() == 1).for_each(|t| lg[t[0] as usize] -= cost);
-                        }
-                        w = writer(lg);
-                        w.resume(&kept, 0, 0);
-                        if stutter.is_some() && cost <= 0.0 && cost != -1.0 {
-                            w.steady(32);
-                        } else if cost < -1.5 {
-                            w.steady(again + again / 3 + 24);
-                        } else if let Some(h) = hole.filter(|_| cost < 0.0) {
-                            if h.2 == "call" {
-                                let mut list = Vec::new();
-                                tokenizer::encode_marked(tok, &h.1, &mut list);
-                                w.fill(list);
-                            } else {
-                                w.fill(tok.encode(&h.1));
-                            }
-                            w.steady(if h.2 == "balk" || h.2 == "call" { 32 } else { 200 });
-                        }
-                        if !out.thinking {
-                            w.stop_at(&marks);
-                        }
-                        continue;
-                    }
-                }
-                if let Some(keep) = turning.filter(|_| body_open && !w.styled() && inner < BACKS).map(|at| given + at).filter(|k| *k > given && out.said.len() > *k && out.said.len() - k <= NEARBY) {
-                    inner += 1;
-                    let kept = out.said[given..keep].to_vec();
-                    let mut o = fresh();
-                    o.mute = true;
-                    kept.iter().for_each(|t| o.push(*t));
-                    o.mute = false;
-                    o.call_sent = o.call.as_ref().map(|c| c.len()).unwrap_or(0);
-                    o.told = o.n;
-                    o.again();
-                    out = o;
-                    let all = [ids, &kept].concat();
-                    let from = d.prepare(&all)?;
-                    let lg = match d.read(&all[from..], true, &mut |_| {}) {
-                        Err(e) if e == deepseek::STOPPED => {
-                            cancelled = true;
-                            break;
-                        }
-                        r => r?,
-                    };
-                    w = writer(lg);
-                    w.resume(&kept, 0, REAL);
-                    if !out.thinking {
-                        w.stop_at(&marks);
-                    }
-                    continue;
-                }
-                let steer = turning.is_some() && (out.call.is_some() || w.styled() || backs >= most);
-                if steer {
-                    rounds += 1;
-                    w.pass(rounds > 2);
-                }
-                let round = turning.filter(|_| !steer).and_then(|at| out.spots.iter().find(|s| s.0 >= given + at).copied()).filter(|s| s.0 < out.said.len()).map(|s| out.line_start(s, given));
-                let circling = round.is_some();
-                if rounds >= 8 && out.call.is_none() {
-                    break;
-                }
-                if let Some((keep, len, own)) = round.map(|s| (s.0, s.1, false)).or_else(|| Some(()).filter(|_| backs < most).and_then(|_| out.doubt())).filter(|s| out.raw.len() - s.1 <= FAR) {
-                    backs += 1;
-                    turns += 1;
-                    rounds += circling as usize;
-                    let kept = out.said[given.min(keep)..keep].to_vec();
-                    let name: String = out.raw[len..].trim_start().chars().enumerate().take_while(|(i, c)| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || *i == 0 && matches!(c, '.' | '#')).map(|c| c.1).collect();
-                    let lead = out.said[keep];
-                    let text = crate::leash::mended(&out.raw[..len], false);
-                    let mut o = fresh();
-                    o.mute = true;
-                    kept.iter().for_each(|t| o.push(*t));
-                    o.flush();
-                    o.mute = false;
-                    out = o;
-                    w = writer(vec![0.0]);
-                    w.resume(&kept, 0, 0);
-                    let shut = w.closer().filter(|_| circling && rounds > 2);
-                    ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", text).set("count", 0usize).set("think", false).set("redo", true));
-                    let all = [ids, &kept].concat();
-                    let from = d.prepare(&all)?;
-                    let mut lg = match d.read(&all[from..], true, &mut |_| {}) {
-                        Err(e) if e == deepseek::STOPPED => {
-                            cancelled = true;
-                            break;
-                        }
-                        r => r?,
-                    };
-                    if shut.is_some() {
-                        rounds = 0;
-                    } else if std::mem::replace(&mut cut, len) == len || circling && !name.starts_with(['.', '#']) || own {
-                        lg[lead as usize] = -1e9;
-                    }
-                    w = writer(lg);
-                    w.resume(&kept, if circling { 0 } else { 40 }, if circling && shut.is_none() { if name.starts_with(['.', '#']) { 10 } else { 48 } } else { 0 });
-                    if own {
-                        w.careful(REAL / 4);
-                    }
-                    if let Some(end) = shut {
-                        tok.encode(end).first().into_iter().for_each(|k| w.force(*k));
-                    }
-                    if circling && shut.is_none() && name.len() > 1 && name.starts_with(['.', '#']) {
-                        w.shun(&name);
-                    }
-                }
-                if !out.thinking {
-                    w.stop_at(&marks);
-                }
-            }
-            for (i, at) in cuts {
-                for (_, v) in out.calls.get_mut(i).map(|c| c.args.iter_mut()).into_iter().flatten().filter(|a| a.0 == "content") {
-                    if v.is_char_boundary(at) && at < v.len() {
-                        v.truncate(at);
-                        v.truncate(v.trim_end().len());
-                        v.push('\n');
-                    }
-                }
-            }
-            looks = w.looks;
-            turns += spun.min(SPINS - 1);
-        }
-    }
-    d.live.stop = Box::new(|| false);
-    d.live.tiers.calm(false);
-    let st = std::mem::take(&mut d.live.stats);
-    let report = d.live.g.prof_report();
-    let had = d.live.tiers.reads.load(Ordering::Relaxed) - had;
-    drop(d);
-    engine.save_usage();
-    out.finish();
-    let secs = first.elapsed().as_secs_f64();
-    if !out.thinking && out.call.is_none() {
-        tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
-    }
-    if let Some(buf) = out.call.take() {
-        out.calls.extend(parse_dsml(&buf));
-    }
-    let n = out.n;
-    if let Some(r) = report {
-        eprintln!("CARD over {} steps\n{r}", st.trips);
-    }
-    let all = (st.gpu + st.ram + st.ssd + st.fake).max(1) as f64 / 100.0;
-    ipc::log("info", format!("DeepSeek: read {} of {} tokens in {:.1}s, wrote {n} in {secs:.1}s, experts {:.0}% graphics card {:.0}% memory {:.0}% disk {:.0}% stand-in, {:.0}% of the weight real, {} steps, {looks} second looks, {turns} times back, {:.0} of {:.0} ms a step waiting for the drive, {} slow steps, {had} experts loaded", ids.len() - reused, ids.len(), ttft_ms / 1000.0, st.gpu as f64 / all, st.ram as f64 / all, st.ssd as f64 / all, st.fake as f64 / all, 100.0 * st.held / st.seen.max(1.0), st.trips, 1e3 * st.wait / st.trips.max(1) as f64, 1e3 * secs / st.trips.max(1) as f64, st.gave_up));
-    let old = if turbo && !params.summary { tok.decode(ids) } else { String::new() };
-    let closed = {
-        let whole = out.raw.trim_end();
-        let from = whole.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let line = whole[from..].trim();
-        let known = from > 0 && line.len() >= 30 && line.len() < 300 && !line.contains("```") && old.contains(line) && !old.rsplit("<｜User｜>").next().unwrap_or("").contains(line);
-        if known { whole[..from].trim_end().to_string() } else { out.raw.clone() }
-    };
-    if closed.len() < out.raw.trim_end().len() && out.calls.is_empty() {
-        ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", crate::leash::mended(&closed, true)).set("count", 0usize).set("think", false).set("redo", true));
-    }
-    let text = if out.calls.is_empty() { crate::leash::mended(&closed, true) } else { out.raw };
-    let text = if turbo && params.form.is_some() {
-        let clean = crate::leash::untagged(&text);
-        if clean != text {
-            ipc::send(&Json::obj().set("type", "tokens").set("id", id).set("text", clean.as_str()).set("count", 0usize).set("think", false).set("redo", true));
-        }
-        clean
-    } else {
-        text
-    };
-    Ok(Turn { text, reasoning: out.reasoning, calls: out.calls, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs })
-}
-
-fn deep_prime(deep: &Mutex<Deep>, ids: &[u32], stop: Box<dyn Fn() -> bool + Send>) -> Result<usize, String> {
-    let mut d = deep.lock().unwrap_or_else(|e| e.into_inner());
-    if d.has_base(ids) || stop() {
-        return Ok(0);
-    }
-    d.live.stop = stop;
-    let r = d.learn(ids);
-    d.live.stop = Box::new(|| false);
-    match r {
-        Ok(n) => Ok(n),
-        Err(e) if e == deepseek::STOPPED => Ok(0),
-        Err(e) => Err(e),
-    }
 }
 
 fn tidy_name(s: &str) -> Option<String> {
@@ -1745,66 +780,32 @@ fn think_of_name(engine: &Engine, messages: &[ChatMessage], effort: Effort, tool
     }
     let ends: Vec<u32> = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|user|>", "<turn|>", "<｜User｜>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
     let mut said = Vec::new();
-    if let Some(d) = &engine.deep {
-        let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
-        if stop() {
-            return Ok(None);
-        }
-        d.live.stop = stop;
-        let slow = d.live.plain();
-        d.live.real(false);
-        let mut from = 0;
-        let r = (|| -> Result<(), String> {
-            from = d.prepare(&ids)?;
-            let mut lg = d.read(&ids[from..], true, &mut |_| {})?;
-            while said.len() < MOST && !(d.live.stop)() {
-                let t = model::argmax(&lg);
-                if ends.contains(&t) {
-                    break;
-                }
-                said.push(t);
-                lg = d.live.step(&[t], true)?;
+    let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = g.as_mut() else { return Ok(None) };
+    let mut from = st.prepare(&ids)?;
+    let chunk = st.model.prefill_chunk();
+    let base = if base_len > from && base_len < before && !st.has_base(&ids[..base_len]) { base_len } else { from };
+    for (to, whole) in [(base, false), (before.max(base), true)] {
+        for ch in ids[from..to].chunks(chunk) {
+            if stop() {
+                return Ok(None);
             }
-            Ok(())
-        })();
-        let stopped = (d.live.stop)();
-        d.live.stop = Box::new(|| false);
-        if slow {
-            let _ = d.prepare(&ids[..(from + 1).min(ids.len())]);
-            d.live.real(true);
+            st.feed(ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len())?;
         }
-        r?;
-        if stopped {
-            return Ok(None);
+        if whole {
+            st.mark()?;
+        } else if to > from {
+            st.mark_base()?;
         }
-    } else {
-        let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(st) = g.as_mut() else { return Ok(None) };
-        let mut from = st.prepare(&ids)?;
-        let chunk = st.model.prefill_chunk();
-        let base = if base_len > from && base_len < before && !st.has_base(&ids[..base_len]) { base_len } else { from };
-        for (to, whole) in [(base, false), (before.max(base), true)] {
-            for ch in ids[from..to].chunks(chunk) {
-                if stop() {
-                    return Ok(None);
-                }
-                st.feed(ch, false, PREFILL_SWAPS_PER_TOKEN * ch.len())?;
-            }
-            if whole {
-                st.mark()?;
-            } else if to > from {
-                st.mark_base()?;
-            }
-            from = to;
-        }
-        let mut lg = None;
-        for ch in ids[from..].chunks(chunk) {
-            lg = st.feed(ch, true, 3)?;
-        }
-        while let Some(t) = lg.as_ref().map(|l| model::argmax(l)).filter(|t| said.len() < MOST && !ends.contains(t)) {
-            said.push(t);
-            lg = st.feed(&[t], true, 3)?;
-        }
+        from = to;
+    }
+    let mut lg = None;
+    for ch in ids[from..].chunks(chunk) {
+        lg = st.feed(ch, true, 3)?;
+    }
+    while let Some(t) = lg.as_ref().map(|l| model::argmax(l)).filter(|t| said.len() < MOST && !ends.contains(t)) {
+        said.push(t);
+        lg = st.feed(&[t], true, 3)?;
     }
     Ok(tidy_name(&tok.decode(&said)))
 }
@@ -1813,14 +814,8 @@ fn name_chat(engine: &Engine, id: &str, messages: &[ChatMessage], effort: Effort
     match think_of_name(engine, messages, effort, tools, base_len, stop) {
         Ok(Some(name)) => ipc::send(&Json::obj().set("type", "title").set("id", id).set("text", name)),
         Ok(None) => {}
-        Err(e) if e == deepseek::STOPPED => {}
         Err(e) => ipc::log("info", format!("the chat got no name: {e}")),
     }
-}
-
-fn idle_stop() -> Box<dyn Fn() -> bool + Send> {
-    PRIME_STOP.store(false, Ordering::SeqCst);
-    Box::new(|| PRIME_STOP.load(Ordering::Relaxed))
 }
 
 fn stop_with(cancel: &Arc<AtomicBool>) -> Box<dyn Fn() -> bool + Send> {
@@ -1837,9 +832,6 @@ fn redo(id: &str) {
 }
 
 fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize) -> Result<Turn, String> {
-    if let Some(d) = &engine.deep {
-        return deep_turn(engine, d, id, ids, params, cancel, base_len);
-    }
     let mut leads = Vec::new();
     loop {
         match turn_once(engine, id, ids, params, cancel, base_len, &leads)? {
@@ -2174,10 +1166,10 @@ fn tool_base(engine: &Engine, effort: Effort, video: bool) -> Result<Vec<u32>, S
 }
 
 fn plain_note(engine: &Engine, effort: Effort, plain: bool) -> String {
-    match (&engine.deep, effort) {
-        (None, Effort::Off) if engine.tok.style != tokenizer::ChatStyle::Qwen4 => format!("{} {}", tools::DIRECT, if plain { tools::PLAIN } else { "" }).trim_end().to_string(),
-        (None, _) => tools::PLAIN.to_string(),
-        (Some(_), _) => String::new(),
+    if effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4 {
+        format!("{} {}", tools::DIRECT, if plain { tools::PLAIN } else { "" }).trim_end().to_string()
+    } else {
+        tools::PLAIN.to_string()
     }
 }
 
@@ -2185,33 +1177,9 @@ fn plain_base(engine: &Engine, effort: Effort) -> Vec<u32> {
     tokenizer::chat_prompt_full(&engine.tok, &[ChatMessage::new("system", &plain_note(engine, effort, true))], effort, None, false).unwrap_or_default()
 }
 
-pub fn make_starts(engine: &Engine, out: &Path) -> Result<(), String> {
-    let mut d = engine.deep.as_ref().ok_or("this is only for DeepSeek")?.lock().unwrap_or_else(|p| p.into_inner());
-    while d.live.warm(64)? > 0 {}
-    let mut list = Vec::new();
-    for (effort, plain) in [(Effort::Off, false), (Effort::High, false), (Effort::Off, true), (Effort::High, true)] {
-        let ids = if plain { plain_base(engine, effort) } else { tool_base(engine, effort, false)? };
-        d.live.reset();
-        d.live.careful = true;
-        let r = d.read(&ids, false, &mut |n| eprintln!("{n} of {}", ids.len()));
-        d.live.careful = false;
-        r?;
-        list.push(d.snap()?);
-    }
-    deepseek::write_starts(&list, out)
-}
-
-pub fn has_tool_base(engine: &Engine, effort: Effort, video: bool) -> bool {
-    let Some(d) = &engine.deep else { return true };
-    tool_base(engine, effort, video).map(|ids| d.lock().unwrap_or_else(|p| p.into_inner()).has_base(&ids)).unwrap_or(true)
-}
-
 pub fn prime(engine: &Engine, effort: Effort, video: bool) -> Result<bool, String> {
     let ids = tool_base(engine, effort, video)?;
     PRIME_STOP.store(false, Ordering::Relaxed);
-    if let Some(d) = &engine.deep {
-        return deep_prime(d, &ids, Box::new(|| PRIME_STOP.load(Ordering::Relaxed))).map(|n| n > 0);
-    }
     let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return Ok(false) };
     if st.has_base(&ids) || PRIME_STOP.load(Ordering::Relaxed) {
@@ -2242,9 +1210,6 @@ pub fn prime(engine: &Engine, effort: Effort, video: bool) -> Result<bool, Strin
 }
 
 pub fn settle(engine: &Engine) {
-    if engine.deep.is_some() {
-        return;
-    }
     while WARMING.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -2270,13 +1235,11 @@ pub fn settle(engine: &Engine) {
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
     let _perf = crate::os::perf_hold();
-    let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
+    let noted = params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4;
     if noted {
         messages.insert(0, ChatMessage::new("system", &plain_note(&engine, params.effort, params.plain)));
     }
-    if engine.deep.is_none() {
-        messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
-    }
+    messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     let tools = params.tool_schema.as_deref().filter(|_| tokenizer::supports_tools(&engine.tok));
     let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, tools) {
         Ok(ids) => ids,
@@ -2291,16 +1254,12 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     }
     let base = if noted { plain_base(&engine, params.effort) } else { Vec::new() };
     let base_len = if ids.starts_with(&base) { base.len() } else { 0 };
-    if params.name && engine.deep.is_none() {
+    if params.name {
         name_chat(&engine, &id, &messages, params.effort, None, base_len, stop_with(&cancel));
     }
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
             ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("calls", calls_json(&t.calls)).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, tools, t.n))));
-            if params.name && engine.deep.is_some() {
-                messages.push(ChatMessage::new("assistant", t.text.trim()));
-                name_chat(&engine, &id, &messages, params.effort, None, 0, idle_stop());
-            }
         }
         Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
     }
@@ -2525,9 +1484,6 @@ pub fn pc_prime(engine: &Engine, key: &str, notes: Vec<ChatMessage>, effort: Eff
     let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let ids = &a[..n];
     let stop = move || PRIME_STOP.load(Ordering::SeqCst) || PRIME_SEQ.load(Ordering::SeqCst) != seq;
-    if let Some(d) = &engine.deep {
-        return deep_prime(d, &ids[..base.min(n)], Box::new(stop)).map(|r| (r, n));
-    }
     let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return Ok((0, 0)) };
     if stop() {
@@ -2612,7 +1568,12 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     let seed = format!("{}{}", cfg.workspace.display(), messages.iter().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or(""));
     let _pc_guard = if cfg.pc { Some(PcGuard::start(&cancel)) } else { None };
     let small = engine.tok.lfm_tools;
-    let do_it = if engine.deep.is_none() { if params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4 { format!(" {}{}", tools::DIRECT, if small { tools::DO_IT } else { "" }) } else if small { tools::DO_IT.to_string() } else { String::new() } } else { tools::DO_IT.to_string() };
+    let do_it = match (params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4, small) {
+        (true, true) => format!(" {}{}", tools::DIRECT, tools::DO_IT),
+        (true, false) => format!(" {}", tools::DIRECT),
+        (false, true) => tools::DO_IT.to_string(),
+        (false, false) => String::new(),
+    };
     let base_n = if cfg.pc {
         if cfg.session.is_empty() {
             let s = PcSession::open("", &[]);
@@ -2640,12 +1601,12 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         2
     } else {
         messages.insert(0, ChatMessage::new("system", tools::STATIC_PROMPT));
-        let style = if engine.deep.is_some() || small { "" } else { tools::STYLE };
+        let style = if small { "" } else { tools::STYLE };
         messages.insert(1, ChatMessage::new("system", format!("{}{do_it} {style}", tools::system_prompt(&cfg)).trim_end()));
         1
     };
     let base_len = tokenizer::chat_prompt_full(&engine.tok, &messages[..base_n], params.effort, Some(&tools_json), false).map(|v| v.len()).unwrap_or(0);
-    if params.name && !cfg.pc && engine.deep.is_none() {
+    if params.name && !cfg.pc {
         name_chat(&engine, &id, &messages, params.effort, Some(&tools_json), base_len, stop_with(&cancel));
     }
     let mut always: std::collections::HashSet<String> = cfg.allow.iter().cloned().collect();
@@ -2660,23 +1621,10 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     let mut seen: std::collections::HashMap<String, (String, usize)> = std::collections::HashMap::new();
     let mut whole: std::collections::HashMap<String, std::collections::HashSet<usize>> = std::collections::HashMap::new();
     let mut turned = 0usize;
-    let mut declined = 0usize;
-    let mut shut_tools: Vec<String> = Vec::new();
-    let mut made: Vec<std::path::PathBuf> = Vec::new();
-    let mut missed = 0usize;
-    let mut idle = 0usize;
-    let mut seen_text: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stuck = 0usize;
     let mut row = (String::new(), 0usize);
     let mut agreed = false;
     let mut query = String::new();
-    let after_web = messages.iter().rposition(|m| m.role == "user").map(|u| messages[..u].iter().any(|m| m.tool_calls.iter().any(|c| tools::kind(&c.name) == "web"))).unwrap_or(false);
-    let own = engine.deep.is_some() && !cfg.pc && !video_skill;
-    let hands = tools::handles(&question);
-    let need = tools::lookups(&question, cfg.web_max);
-    let mut nosurf = own && after_web && !tools::seeks(&question);
-    force_answer = force_answer || nosurf && !hands;
-    let (mut misses, mut found) = (0usize, 0usize);
     let room = (context_of(&engine) * 3 / 5).max(3000);
     let research_over = |used: usize| used >= cfg.web_max || started.elapsed().as_secs() >= cfg.web_secs;
     let step_think = if params.think_limit == 0 { 0 } else { (params.think_limit * 3 / 8).max(params.think_limit.min(1000)) };
@@ -2687,15 +1635,10 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         let mut params = params.clone();
         params.no_tools = force_answer;
         params.tools = !force_answer;
-        if params.form.is_none() && engine.deep.is_some() {
-            params.form = Some(Arc::new(crate::form::Form::new(&tools_json)));
-        }
         params.think_limit = step_think;
         params.place = Some(cfg.workspace.clone());
         params.early = step == 0 && !cfg.used && !force_answer;
         params.twice = messages.iter().rev().take(5).any(|m| m.role == "tool" && m.content.contains("are exactly the same, so nothing was changed"));
-        params.refused = shut_tools.clone();
-        params.made = Some(made.clone()).filter(|_| engine.deep.is_some() && missed < 2);
         if cfg.pc {
             params.temp = if step == 0 { 0.0 } else { 0.3 };
             params.copy_ahead = true;
@@ -2728,22 +1671,12 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         }
         let mut cm = ChatMessage::new("assistant", turn.text.trim());
         cm.reasoning = turn.reasoning.trim().to_string();
-        if engine.deep.is_some() && !cfg.pc {
-            turn.calls.dedup_by(|a, b| a.name == b.name && a.args == b.args);
-            let mut left = need.saturating_sub(found).max(1);
-            turn.calls.retain(|c| {
-                let web = own && tools::kind(&c.name) == "web";
-                let keep = !web || left > 0;
-                left -= (web && left > 0) as usize;
-                keep
-            });
-        }
         cm.tool_calls = turn.calls.clone();
         messages.push(cm);
         let said = turn.text.trim();
         let open = !cfg.pc && turn.calls.is_empty() && !turn.cancelled && !turn.full && !params.no_tools && !said.ends_with('?');
         let empty = open
-            && if engine.deep.is_some() || engine.tok.lfm_tools {
+            && if engine.tok.lfm_tools {
                 !nudged && actions == 0 && only_said(said) && !(cfg.used && wonders(&question))
             } else {
                 checks < 2 && (actions > 0 || cfg.used && said.len() < 1500) && (said.is_empty() || unfinished(&engine, &messages, params.effort, &tools_json).unwrap_or(false))
@@ -2797,22 +1730,16 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                     None
                 };
                 let call = asked.as_ref().unwrap_or(call);
-                let cut = ((engine.deep.is_some() || small) && tools::cuts(call, &question, &turn.text)).then(|| {
+                let cut = (small && tools::cuts(call, &question, &turn.text)).then(|| {
                     let mut c = call.clone();
                     c.args.iter_mut().filter(|a| a.0 == "new").for_each(|a| a.1.clear());
                     c
                 });
                 let call = cut.as_ref().unwrap_or(call);
                 let web = tools::kind(&call.name) == "web";
-                if web && nosurf && !research_over(web_used) {
-                    refused += 1;
-                    let o = skip_tool(&id, &cid, call, "Answered without searching", "This was not run: what you already have is enough. Answer the user now.");
-                    messages.push(ChatMessage::new("tool", o.model));
-                    continue;
-                }
                 if web && research_over(web_used) {
                     refused += 1;
-                    let o = skip_tool(&id, &cid, call, "Research limit reached", if engine.deep.is_some() || small { "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm." } else { "The research limit is reached, so this was not run. Do not search or browse again. Answer the user now with what you found, and say briefly what you could not confirm." });
+                    let o = skip_tool(&id, &cid, call, "Research limit reached", if small { "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm." } else { "The research limit is reached, so this was not run. Do not search or browse again. Answer the user now with what you found, and say briefly what you could not confirm." });
                     messages.push(ChatMessage::new("tool", o.model));
                     continue;
                 }
@@ -2831,7 +1758,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         query = q.trim().chars().take(200).collect();
                     }
                 }
-                if (engine.deep.is_some() || small) && matches!(call.name.as_str(), "ask" | "ask_user") && tools::arg(call, "question").map(tools::begs).unwrap_or(false) {
+                if small && matches!(call.name.as_str(), "ask" | "ask_user") && tools::arg(call, "question").map(tools::begs).unwrap_or(false) {
                     let o = tools::ToolOut::ok("Went on without asking".into(), "The app itself asks the user whenever a step needs approval, so there is no need to ask. Do the step now with the tool.".into(), String::new());
                     ipc::send(&Json::obj().set("type", "tool_call").set("id", &id).set("call", &cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call)));
                     ipc::send(&Json::obj().set("type", "tool_result").set("id", &id).set("call", &cid).set("ok", true).set("title", o.title.as_str()).set("detail", "").set("model", o.model.as_str()).set("ms", 0u64));
@@ -2864,7 +1791,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         o.model.push_str("\n[You did exactly this before and it changed nothing. Do something different, or tell the user it did not work.]");
                     }
                 }
-                if web && o.ok && (engine.deep.is_some() || small) {
+                if web && o.ok && small {
                     let same = seen.entry(format!("{}{:?}", call.name, call.args)).or_insert_with(|| (String::new(), 0));
                     if same.0 == o.model {
                         o.model = "[This is exactly what the same call brought before. Use other search words, open one of the results, or go on with what you already know and say what you could not confirm.]".into();
@@ -2875,25 +1802,14 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 if web {
                     web_used += 1;
                     let over = research_over(web_used);
-                    let empty = !o.ok || told.contains("does not appear on this page") || told.contains("Elements: (none)") && told.len() < 400 || o.model.starts_with("[This is exactly what the same call brought before");
-                    if empty {
-                        misses += 1;
-                    } else {
-                        found += 1;
-                    }
-                    let enough = own && (found >= need || found > 0 && misses >= 2 || misses >= 4);
-                    if own && (over || enough) {
-                        nosurf = true;
-                        force_answer = force_answer || !hands;
-                        o.model.push_str(if hands { "\n\n[That is enough from the web. Now do the rest of the request with it, then answer.]" } else { "\n\n[That is enough from the web. Answer the user now.]" });
-                    } else if over {
-                        o.model.push_str(if engine.deep.is_some() || small { "\n\n[Research limit reached. Do not search or browse again. If the user also asked for a file or a change, do that now with what you found, then answer.]" } else { "\n\n[Research limit reached. Answer the user now with what you found. Do not search or browse again.]" });
+                    if over {
+                        o.model.push_str(if small { "\n\n[Research limit reached. Do not search or browse again. If the user also asked for a file or a change, do that now with what you found, then answer.]" } else { "\n\n[Research limit reached. Answer the user now with what you found. Do not search or browse again.]" });
                     } else {
                         o.model.push_str(&format!("\n\n[Web lookups used: {web_used} of {}. Answer as soon as you have enough.]", cfg.web_max));
                     }
                 }
                 if !cfg.pc && !web && call.name != "ask" && call.name != "ask_user" {
-                    if (engine.deep.is_some() || small) && call.name == "read" && o.ok {
+                    if small && call.name == "read" && o.ok {
                         let lines = o.model.split("\n[showing lines").next().unwrap_or("").to_string();
                         if let Some(p) = o.path.clone().filter(|_| !lines.trim().is_empty()) {
                             let from = tools::arg(call, "offset").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
@@ -2908,20 +1824,6 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                     } else if !o.ok && matches!(call.name.as_str(), "edit" | "write") {
                         whole.clear();
                     }
-                    if engine.deep.is_some() && matches!(call.name.as_str(), "write" | "edit") {
-                        missed = if o.ok { 0 } else if call.name == "edit" { missed + 1 } else { missed };
-                        if let Some(p) = o.path.as_ref().filter(|_| o.ok).map(std::path::PathBuf::from) {
-                            let big = std::fs::metadata(&p).map(|m| m.len() >= PIECES).unwrap_or(false);
-                            if o.added + o.removed == 0 {
-                                o.model = "[The file already had exactly this text, so nothing changed. Use edit with only the piece that is wrong or missing.]".into();
-                            } else if big && call.name == "write" {
-                                o.model.push_str(" The file is saved. To go on with it or to correct it, use edit with only that piece. An empty old puts new at the end of the file, before the closing tags.");
-                            }
-                            if !made.contains(&p) {
-                                made.push(p);
-                            }
-                        }
-                    }
                     let same = seen.entry(format!("{}{:?}", call.name, call.args)).or_insert_with(|| (String::new(), 0));
                     if same.0 == o.model || same.1 > 0 && o.model.starts_with("[You already have these lines") {
                         same.1 += 1;
@@ -2929,33 +1831,15 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         *same = (o.model.clone(), 1);
                     }
                     let times = same.1;
-                    if engine.deep.is_some() && o.model.starts_with("The user declined") {
-                        declined += 1;
-                        if declined > 1 {
-                            shut_tools.push(call.name.clone());
-                        }
-                    }
-                    let news = seen_text.insert(o.model.clone());
                     if o.added + o.removed > 0 {
-                        idle = 0;
                         whole.clear();
-                        seen_text.clear();
-                        shut_tools.clear();
-                    } else if engine.deep.is_some() && o.ok && news && times == 1 && !o.model.starts_with("[You already have") && !o.model.starts_with("[The file has only") && !o.model.starts_with("[The file already had") {
-                        idle = 0;
-                        shut_tools.clear();
-                    } else if engine.deep.is_some() && o.ok && (!news || times > 1 || o.model.starts_with("[You already have") || o.model.starts_with("[The file has only") || o.model.starts_with("[The file already had")) {
-                        idle += 1;
-                        if (idle > 1 || call.name != "read") && !shut_tools.contains(&call.name) {
-                            shut_tools.push(call.name.clone());
-                        }
                     }
                     if o.ok && (o.added + o.removed > 0 || call.name == "video") {
                         stuck = 0;
                     } else if !o.ok {
                         stuck += 1;
                     }
-                    if stuck >= STUCK_STOP || (!o.ok && times >= if engine.deep.is_some() || small { SAME_SOON } else { SAME_STOP }) {
+                    if stuck >= STUCK_STOP || (!o.ok && times >= if small { SAME_SOON } else { SAME_STOP }) {
                         force_answer = true;
                         o.model.push_str("\n\n[Too many steps in a row did not work, so the tools are now off. Tell the user in two or three plain sentences what went wrong and what you would try next. Do not say it is done.]");
                     } else if stuck > 0 && stuck % STUCK_HINT == 0 && !o.ok {
@@ -2965,12 +1849,8 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         o.model = format!("[This is the same result for the {times}th time, so the tools are now off. Tell the user in two or three plain sentences what is done and what is still open.]");
                     } else if o.ok && tools::kind(&call.name) == "read" && times > 1 {
                         let note = "[You already have exactly this and nothing has changed since. Do the next open step with it, or answer the user.]";
-                        if engine.deep.is_some() {
-                            o.model = note.into();
-                        } else {
-                            o.model.push_str("\n\n");
-                            o.model.push_str(note);
-                        }
+                        o.model.push_str("\n\n");
+                        o.model.push_str(note);
                     } else if times > 1 && !o.ok {
                         o.model.push_str("\n\n[You already did exactly this and got the same result. Doing it again will not help: change something else first.]");
                     }
@@ -2997,7 +1877,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 }
             }
             turned += (refused > 0 && ran == 0) as usize;
-            if turned > if engine.deep.is_some() || small { 1 } else { 0 } {
+            if turned > if small { 1 } else { 0 } {
                 force_answer = true;
             }
         }
@@ -3009,7 +1889,6 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     }
     let Some(t) = last else { return };
     let share = parts(&engine.tok, &messages, Some(&tools_json), if messages.last().map(|m| m.role == "assistant").unwrap_or(false) { 0 } else { t.n });
-    let whole = (params.name && engine.deep.is_some()).then(|| messages.clone());
     if cfg.pc && !cfg.session.is_empty() {
         let pending = if cancel.load(Ordering::Relaxed) { "[The user stopped the last task.]".to_string() } else { String::new() };
         *PC_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcSession { key: cfg.session.clone(), messages, pending });
@@ -3021,30 +1900,10 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     stats.push("lines_added", added);
     stats.push("lines_removed", removed);
     ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled || cancel.load(Ordering::Relaxed)).set("calls", calls_json(&t.calls)).set("stats", stats));
-    if let Some(m) = whole {
-        name_chat(&engine, &id, &m, params.effort, Some(&tools_json), 0, idle_stop());
-    }
 }
 
 
-const BACKS: usize = 2;
-const NEARBY: usize = 240;
-const RENAMES: usize = 24;
-const WHOLE: usize = 120;
 const READ_STOP: usize = 4;
-const FAR: usize = 700;
-const REDO: [&str; 11] = ["correct", "fixed", "fix ", "issue", "improved", "working version", "mistake", "error", "problem", "updated version", "better version"];
-const SPINS: usize = 10;
-const MEANT: usize = 3;
-const REAL: usize = 64;
-const CLOSE: usize = 12;
-const DODGE: [&str; 22] = ["i don't have", "i do not have", "i can't", "i cannot", "i'm not able", "i am not able", "i'm unable", "i am unable", "i'm not sure", "i am not sure", "i'm sorry", "i am sorry", "i apologize", "i'm not aware", "i won't", "i should note", "i should be clear", "i need to clarify", "i need more", "sorry,", "unfortunately, i", "as an ai"];
-
-fn share_of(l: &[f32], k: u32) -> f32 {
-    let top = l.iter().fold(f32::MIN, |a, b| a.max(*b));
-    let all: f32 = l.iter().map(|v| (v - top).exp()).sum();
-    l.get(k as usize).map(|v| (v - top).exp() / all).unwrap_or(1.0)
-}
 
 struct Out<'a> {
     id: &'a str,
@@ -3067,7 +1926,6 @@ struct Out<'a> {
     reasoning: String,
     think_n: usize,
     quiet: bool,
-    tools: bool,
     mute: bool,
     spots: Vec<(usize, usize)>,
     said: Vec<u32>,
@@ -3075,16 +1933,6 @@ struct Out<'a> {
     calls: Vec<tokenizer::ToolCall>,
     tc: (Option<u32>, Option<u32>),
     lfm: bool,
-    dsml: Option<u32>,
-    drafting: bool,
-}
-
-const DSML_END: [&str; 2] = ["</｜DSML｜ calls>", "</｜DSML｜calls>"];
-const DSML_DONE: [&str; 2] = ["</｜DSML｜ invoke>", "</｜DSML｜invoke>"];
-const DSML_CALL: [&str; 2] = ["<｜DSML｜ invoke name=\"", "<｜DSML｜invoke name=\""];
-
-fn mark_at(s: &str, marks: &[&str]) -> Option<(usize, usize)> {
-    marks.iter().filter_map(|m| s.find(m).map(|i| (i, i + m.len()))).min()
 }
 
 impl<'a> Out<'a> {
@@ -3111,7 +1959,6 @@ impl<'a> Out<'a> {
             reasoning: String::new(),
             think_n: 0,
             quiet: params.effort == Effort::Off,
-            tools: params.tools,
             mute: false,
             spots: Vec::new(),
             said: Vec::new(),
@@ -3119,119 +1966,11 @@ impl<'a> Out<'a> {
             calls: Vec::new(),
             tc: if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
             lfm: tok.lfm_tools,
-            dsml: if tok.style == tokenizer::ChatStyle::DeepSeek { tok.special(tokenizer::DSML) } else { None },
-            drafting: false,
         }
-    }
-
-    fn again(&self) {
-        if let Some(c) = self.call.as_deref().filter(|_| self.drafting) {
-            ipc::send(&Json::obj().set("type", "tool_prep").set("id", self.id).set("state", "progress").set("chars", c.len()).set("delta", c).set("redo", true).set("count", 0usize));
-        }
-    }
-
-    fn prep(&mut self, state: &str) {
-        if self.mute {
-            return;
-        }
-        ipc::send(&Json::obj().set("type", "tool_prep").set("id", self.id).set("state", state).set("count", self.n - self.told));
-        self.told = self.n;
-        self.last_flush = Instant::now();
-    }
-
-    fn doubt(&self) -> Option<(usize, usize, bool)> {
-        if !self.quiet || self.thinking || self.call.is_some() || self.raw.matches("```").count() % 2 == 1 {
-            return None;
-        }
-        let mut from = self.raw.len().saturating_sub(400);
-        while !self.raw.is_char_boundary(from) {
-            from += 1;
-        }
-        if self.raw.contains("\n\n") && self.raw.rsplit("\n\n").next().map(crate::leash::regrets).unwrap_or(false) {
-            return None;
-        }
-        let (at, own) = crate::leash::slip(&self.raw[from..], from == 0, self.tools)?;
-        let i = self.spots.iter().rposition(|s| s.1 <= from + at)?;
-        (i > 0).then(|| (self.spots[i].0, self.spots[i].1, own))
-    }
-
-    fn rounds(&self) -> Option<(usize, usize)> {
-        if self.thinking || self.call.is_some() || !self.raw.ends_with(['.', '!', '?', '\n']) {
-            return None;
-        }
-        let open = self.raw.match_indices("```").map(|m| m.0 + 3).collect::<Vec<_>>();
-        if open.len() % 2 == 1 {
-            return None;
-        }
-        let mut from = self.raw.len().saturating_sub(3000).max(open.last().copied().unwrap_or(0)).max(crate::leash::last_regret(&self.raw));
-        while !self.raw.is_char_boundary(from) {
-            from += 1;
-        }
-        if self.raw[from..].contains("</") {
-            return None;
-        }
-        let at = from + crate::leash::rounds(&self.raw[from..])?;
-        self.spots.iter().rfind(|s| s.1 <= at).copied().filter(|s| s.0 > 0)
-    }
-
-    fn closing(&self) -> Option<(usize, usize)> {
-        let spot = self.rounds()?;
-        let told = &self.raw[..spot.1];
-        (told.ends_with("\n\n") && told.split_whitespace().count() >= WHOLE).then_some(spot)
-    }
-
-    fn copied(&self) -> Option<(usize, usize)> {
-        if self.thinking || self.call.is_some() {
-            return None;
-        }
-        let marks: Vec<usize> = self.raw.match_indices("```").map(|m| m.0).collect();
-        let [a, b, c] = marks[..] else { return None };
-        let body = |at: usize| self.raw[at + 3..].split_once('\n').map(|s| s.1.trim_start().to_lowercase());
-        let (first, second) = (body(a)?, body(c)?);
-        let lead: String = second.chars().take(15).collect();
-        let between = self.raw[b + 3..c].to_lowercase();
-        if lead.chars().count() < 15 || b - a < 400 || !first.starts_with(&lead) || !REDO.iter().any(|w| between.contains(w)) {
-            return None;
-        }
-        self.spots.iter().rfind(|s| s.1 <= b + 3).copied()
-    }
-
-    fn retold(&self, least: usize) -> Option<(usize, usize)> {
-        if self.thinking || self.call.is_some() || !self.raw.ends_with(['.', '!', '?', '\n']) || self.raw.contains("```") || self.raw.contains("</") {
-            return None;
-        }
-        let at = crate::leash::retold(&self.raw, least.max(crate::leash::last_regret(&self.raw)))?;
-        self.spots.iter().rfind(|s| s.1 <= at).copied()
     }
 
     fn lead(&self) -> Option<u32> {
         self.said.iter().copied().find(|t| Some(*t) != self.think_start && Some(*t) != self.think_end && !self.tok.decode(&[*t]).trim().is_empty())
-    }
-
-    fn line_start(&self, spot: (usize, usize), given: usize) -> (usize, usize) {
-        let line = self.raw[..spot.1].rfind('\n').map(|p| p + 1).unwrap_or(0);
-        self.spots.iter().rev().find(|s| s.1 <= line).copied().filter(|s| s.0 > given && spot.1 - s.1 < 300).unwrap_or(spot)
-    }
-
-    fn boasts(&self) -> bool {
-        if !self.quiet || self.n > 24 || self.call.is_some() || self.thinking {
-            return false;
-        }
-        let s = self.raw.trim_start().to_lowercase().replace('’', "'");
-        let thing = ["the file", "the page", "the script", "the game", "the app", "the program", "the project", "it"].iter().any(|t| s.strip_prefix(t).map(|r| [" is written", " is saved", " is ready", " is created", " is done", " is finished", " has been ", " was written", " was created", "'s written", "'s ready", "'s done"].iter().any(|w| r.starts_with(w))).unwrap_or(false));
-        thing || ["i've written", "i've created", "i've saved", "i've built", "i've made", "i have written", "i have created", "i have saved", "i have built", "i have made"].iter().any(|p| s.starts_with(p))
-    }
-
-    fn dodges(&self) -> bool {
-        if !self.quiet || self.n > 24 || self.call.is_some() || self.thinking {
-            return false;
-        }
-        let s = self.raw.trim_start().to_lowercase().replace('’', "'");
-        DODGE.iter().any(|p| s.starts_with(p))
-    }
-
-    fn notes(&self) -> bool {
-        self.quiet && self.n <= 240 && self.call.is_none() && !self.thinking && crate::leash::notes(&self.raw)
     }
 
     fn strays(&self, plain: bool) -> bool {
@@ -3287,80 +2026,9 @@ impl<'a> Out<'a> {
         self.last_flush = Instant::now();
     }
 
-    fn open_dsml(&mut self) {
-        let text = if self.thinking { &mut self.reasoning } else { &mut self.raw };
-        if text.ends_with('<') {
-            text.pop();
-        }
-        if self.pending.ends_with('<') {
-            self.pending.pop();
-        }
-        if self.thinking {
-            self.think_over();
-        } else {
-            self.flush();
-        }
-        self.call = Some(format!("<{}", tokenizer::DSML));
-        self.call_sent = 0;
-        self.drafting = false;
-        self.told = self.n.saturating_sub(1);
-        self.last_flush = Instant::now();
-    }
-
-    fn push_dsml(&mut self, t: u32) {
-        let piece = if Some(t) == self.dsml { tokenizer::DSML.to_string() } else { self.dec.push(self.tok, t) };
-        let Some(mut buf) = self.call.take() else { return };
-        buf.push_str(&piece);
-        if !self.drafting {
-            if let Some((at, _)) = mark_at(&buf, &DSML_CALL) {
-                buf.drain(..at);
-                self.drafting = true;
-                self.call_sent = 0;
-                self.prep("start");
-            } else if mark_at(&buf, &DSML_END).is_some() {
-                self.dec = StreamDecoder::default();
-                return;
-            }
-        }
-        if self.drafting {
-            if let Some((_, end)) = mark_at(&buf, &DSML_DONE) {
-                let rest = buf.split_off(end);
-                self.calls.extend(parse_dsml(&buf));
-                self.drafting = false;
-                self.prep("end");
-                buf = rest;
-            } else if !self.mute && self.last_flush.elapsed().as_millis() >= 50 {
-                let name = mark_at(&buf, &DSML_CALL).and_then(|(_, a)| buf[a..].find('"').map(|e| buf[a..a + e].to_string()));
-                let delta = buf[self.call_sent.min(buf.len())..].to_string();
-                self.call_sent = buf.len();
-                self.last_flush = Instant::now();
-                ipc::send(&Json::obj().set("type", "tool_prep").set("id", self.id).set("state", "progress").set("chars", buf.len()).set("name", name).set("delta", delta).set("count", self.n - self.told));
-                self.told = self.n;
-            }
-        }
-        self.call = Some(buf);
-    }
-
-    fn finish(&mut self) {
-        self.flush();
-        if !self.pending.is_empty() {
-            self.pending_n = 1;
-            self.dsml = None;
-            self.flush();
-        }
-    }
-
     fn push(&mut self, t: u32) {
         self.n += 1;
         self.said.push(t);
-        if self.dsml.is_some() {
-            if self.call.is_some() {
-                return self.push_dsml(t);
-            }
-            if Some(t) == self.dsml {
-                return self.open_dsml();
-            }
-        }
         if self.tc.0.is_some() && Some(t) == self.tc.0 {
             self.flush();
             self.call = Some(String::new());
@@ -3486,11 +2154,7 @@ impl<'a> Out<'a> {
             self.pending_n = 0;
         }
         if self.pending_n > 0 && !self.hush() {
-            let held = self.dsml.is_some() && self.pending.ends_with('<') && self.pending.pop().is_some();
             ipc::send(&Json::obj().set("type", "tokens").set("id", self.id).set("text", std::mem::take(&mut self.pending)).set("count", self.pending_n).set("think", self.thinking));
-            if held {
-                self.pending.push('<');
-            }
             self.pending_n = 0;
             self.last_flush = Instant::now();
         }
@@ -3768,45 +2432,13 @@ fn loose_args(body: &str) -> Vec<(String, String)> {
         let named = tag.find("name=").map(|p| tag[p + 5..].trim_start_matches(['"', '\'']).split(['"', '\'', ' ', '>']).next().unwrap_or("")).or_else(|| tag.split_once('=').map(|x| x.1.trim_matches(['"', '\'', ' '])));
         let bare = tag.trim();
         let key = named.unwrap_or(bare);
-        let end = if named.is_some() { ["</parameter", "</｜DSML｜parameter", "<parameter ", "<｜DSML｜parameter "].iter().filter_map(|m| after.find(m)).min().or_else(|| after.rfind("</")) } else { after.find(&format!("</{bare}>")) };
+        let end = if named.is_some() { ["</parameter", "<parameter "].iter().filter_map(|m| after.find(m)).min().or_else(|| after.rfind("</")) } else { after.find(&format!("</{bare}>")) };
         match end.filter(|_| !tag.starts_with('/') && known(key) && !tag.contains("invoke") && !tag.contains("function")) {
             Some(end) => {
                 out.push((key.to_string(), after[..end].to_string()));
                 rest = &after[end..];
             }
             None => rest = after,
-        }
-    }
-    out
-}
-
-pub fn parse_dsml(s: &str) -> Vec<tokenizer::ToolCall> {
-    let s = s.replace("｜DSML｜ ", tokenizer::DSML);
-    let mut out = Vec::new();
-    for part in s.split(DSML_CALL[1]).skip(1) {
-        let Some(e) = part.find('"') else { continue };
-        let name = part[..e].trim().to_string();
-        let mut body = &part[e..];
-        let mut args = Vec::new();
-        while let Some(p) = body.find("<｜DSML｜parameter name=\"") {
-            let r = &body[p + "<｜DSML｜parameter name=\"".len()..];
-            let Some(e) = r.find('"') else { break };
-            let key = r[..e].trim().to_string();
-            let Some(g) = r[e..].find('>') else { break };
-            let plain = r[e..e + g].contains("string=\"false\"");
-            let v = &r[e + g + 1..];
-            let end = ["</｜DSML｜parameter>", "<｜DSML｜parameter", "</｜DSML｜invoke>"].iter().filter_map(|m| v.find(m)).min().unwrap_or(v.len());
-            if !(plain && v[..end].trim() == "null") {
-                let stray = v[..end].find("｜DSML｜").map(|p| v[..p].trim_end_matches(['<', '/', '\\']).len()).unwrap_or(end);
-                args.push((key, v[..stray].to_string()));
-            }
-            body = &v[end..];
-        }
-        if args.is_empty() {
-            args = loose_args(part[e..].split("</｜DSML｜invoke>").next().unwrap_or(""));
-        }
-        if !name.is_empty() {
-            out.push(tokenizer::ToolCall { name, args });
         }
     }
     out

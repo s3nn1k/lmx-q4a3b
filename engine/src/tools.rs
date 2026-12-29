@@ -20,12 +20,11 @@ pub struct AgentCfg {
     pub session: String,
     pub skills: Vec<PathBuf>,
     pub room: usize,
-    pub asked: String,
 }
 
 impl AgentCfg {
     pub fn new(workspace: PathBuf) -> AgentCfg {
-        AgentCfg { workspace, allow: Vec::new(), bypass: false, web_max: 8, web_secs: 240, video: false, pc: false, used: false, session: String::new(), skills: Vec::new(), room: MODEL_MAX, asked: String::new() }
+        AgentCfg { workspace, allow: Vec::new(), bypass: false, web_max: 8, web_secs: 240, video: false, pc: false, used: false, session: String::new(), skills: Vec::new(), room: MODEL_MAX }
     }
 }
 
@@ -560,27 +559,7 @@ pub fn resolve(cfg: &AgentCfg, p: &str) -> PathBuf {
         None => PathBuf::from(raw),
     };
     let p = normalize(&if path.is_absolute() { path } else { cfg.workspace.join(path) });
-    let p = mistyped(cfg, &p).unwrap_or(p);
-    shortened(cfg, &p).unwrap_or(p)
-}
-
-fn shortened(cfg: &AgentCfg, p: &Path) -> Option<PathBuf> {
-    if cfg.asked.is_empty() {
-        return None;
-    }
-    let own = normalize(&cfg.workspace);
-    let above = |d: &Path| fold(d.to_string_lossy().into_owned()) != fold(own.to_string_lossy().into_owned()) && under(d, &own);
-    let (dir, file) = if above(p) { (p, None) } else { (p.parent()?, p.file_name()) };
-    let said = cfg.asked.to_lowercase();
-    let named = dir.file_name().map(|n| said.contains(&n.to_string_lossy().to_lowercase())).unwrap_or(false);
-    let wide = ["folder above", "parent folder", "one level up", "outside", "home folder", "user folder", "drive", "disk", "my pc", "computer", "other folder", "another folder"].iter().any(|w| said.contains(w));
-    if !above(dir) || named || wide {
-        return None;
-    }
-    match file {
-        None => Some(own),
-        Some(f) => (!p.exists()).then(|| own.join(f)),
-    }
+    mistyped(cfg, &p).unwrap_or(p)
 }
 
 fn mistyped(cfg: &AgentCfg, p: &Path) -> Option<PathBuf> {
@@ -1291,11 +1270,6 @@ fn shell(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let body = if text.trim().is_empty() { "(no output)".to_string() } else { text.trim_end().to_string() };
     let mut o = ToolOut::ok(format!("Ran {}", first_line(&command)), format!("Exit code {code}{note}\n{}", clip(&no_ink(&body), MODEL_MAX)), format!("$ {command}\n{}\n[exit code {code} · {secs:.1}s]{note}", clip(&body, UI_MAX)));
     o.ok = code == 0;
-    let low = body.to_lowercase();
-    let told = ["error", "cannot", "can't", "not found", "not recognized", "denied", "exception", "failed", "no such", "invalid"].iter().any(|w| low.contains(w));
-    if code > 0 && !told && !cfg.asked.is_empty() {
-        o.model.push_str("\n(The command gave no error text, so it may have worked. Check the result before running it again.)");
-    }
     Ok(o)
 }
 
@@ -1362,41 +1336,4 @@ pub fn stop_task(id: &str) -> bool {
 pub fn task_output(id: &str) -> Option<String> {
     let t = tasks().lock().unwrap_or_else(|e| e.into_inner());
     t.get(id).map(|b| clip(&b.output.lock().unwrap_or_else(|e| e.into_inner()), UI_MAX))
-}
-
-const SEEK: [&str; 40] = ["search", "searching", "google", "googling", "browse", "browser", "online", "internet", "web", "website", "websites", "webpage", "url", "link", "links", "source", "sources", "research", "news", "weather", "forecast", "latest", "newest", "recent", "currently", "current", "today", "tonight", "yesterday", "tomorrow", "live", "now", "nowadays", "updated", "update", "suche", "aktuell", "heute", "jetzt", "nachrichten"];
-const JUDGE: [&str; 64] = ["think", "thoughts", "opinion", "should", "shall", "explain", "why", "worth", "advice", "advise", "agree", "feel", "mean", "means", "meaning", "summarize", "summarise", "summary", "shorter", "longer", "simpler", "translate", "rewrite", "rephrase", "reword", "change", "fix", "make", "write", "create", "add", "remove", "save", "turn", "put", "convert", "format", "list", "table", "thanks", "thank", "thx", "ok", "okay", "cool", "nice", "great", "good", "yes", "yeah", "yep", "no", "nope", "sure", "calculate", "imagine", "suppose", "assume", "invest", "investing", "denkst", "meinst", "warum", "danke"];
-const HERE: [&str; 15] = ["it", "this", "that", "these", "those", "they", "he", "she", "you", "i", "we", "my", "your", "its", "there"];
-const VERBS: [&str; 18] = ["is", "are", "was", "were", "do", "does", "did", "can", "could", "would", "will", "should", "have", "has", "what", "how", "if", "but"];
-
-pub fn seeks(ask: &str) -> bool {
-    let low = ask.to_lowercase().replace('\u{2019}', "'");
-    if ["http://", "https://", "www.", "look up", "look it up", "look that up", "look this up", "look for", "find me", "find out", "check online", "right now", "this week", "this month", "this year", "how much is", "how much does", "how much are", "price of", "cost of", "prices for", "who won", "who is the", "release date", "open today", "in stock"].iter().any(|p| low.contains(p)) {
-        return true;
-    }
-    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
-    let judged = words.iter().any(|w| JUDGE.contains(w));
-    let judged = judged || words.iter().take(4).any(|w| *w == "you") && words.first().map(|w| VERBS.contains(w)).unwrap_or(false);
-    let sought = words.iter().enumerate().any(|(i, w)| SEEK.contains(w) && !(matches!(*w, "source" | "sources" | "current" | "update" | "live" | "now" | "today") && judged) && !(i > 0 && matches!(words[i - 1], "this" | "that" | "your" | "the") && matches!(*w, "link" | "website" | "web" | "source" | "news" | "search" | "research") && judged));
-    if sought {
-        return true;
-    }
-    let deictic = words.first().map(|w| VERBS.contains(w)).unwrap_or(false) && words.iter().skip(1).take(3).any(|w| HERE.contains(w));
-    !judged && !deictic && !words.is_empty()
-}
-
-const HANDS: [&str; 44] = ["file", "files", "folder", "folders", "directory", "desktop", "save", "put", "write", "create", "make", "build", "generate", "edit", "change", "update", "fix", "add", "remove", "delete", "rename", "move", "copy", "run", "start", "install", "download", "execute", "test", "html", "page", "website", "script", "txt", "md", "pdf", "csv", "json", "app", "program", "datei", "ordner", "speichern", "speichere"];
-const DEEP: [&str; 16] = ["research", "detailed", "in detail", "thorough", "in depth", "in-depth", "compare", "comparison", " vs ", "versus", "report", "article", "essay", "everything", "as much as", "several sources"];
-
-pub fn handles(ask: &str) -> bool {
-    ask.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| HANDS.contains(&w))
-}
-
-pub fn lookups(ask: &str, most: usize) -> usize {
-    let low = format!(" {} ", ask.to_lowercase());
-    if DEEP.iter().any(|d| low.contains(d)) {
-        return most;
-    }
-    let count = low.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.parse::<usize>().ok()).find(|n| (2..=10).contains(n));
-    count.map(|n| n + 1).unwrap_or(2).clamp(1, most.max(1))
 }

@@ -1,6 +1,6 @@
-use crate::deepseek::Aligned;
 use crate::json::{self, Json};
 use crate::os;
+use std::alloc::{alloc, dealloc, Layout};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
@@ -12,6 +12,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BLOCK: usize = 4 << 20;
 const PAGE: usize = 4096;
+
+struct Aligned {
+    ptr: *mut u8,
+    cap: usize,
+}
+
+unsafe impl Send for Aligned {}
+unsafe impl Sync for Aligned {}
+
+impl Aligned {
+    fn new(cap: usize) -> Aligned {
+        let cap = cap.div_ceil(PAGE).max(1) * PAGE;
+        let ptr = unsafe { alloc(Layout::from_size_align(cap, PAGE).unwrap()) };
+        assert!(!ptr.is_null(), "out of memory");
+        Aligned { ptr, cap }
+    }
+    fn slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.cap) }
+    }
+    fn slice_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) }
+    }
+}
+
+impl Drop for Aligned {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.ptr, Layout::from_size_align(self.cap, PAGE).unwrap()) };
+    }
+}
 const RUN: u64 = 32;
 const STREAMS: u64 = 4;
 const BEAT_MS: u64 = 400;
@@ -115,7 +144,6 @@ struct Job {
     repo: String,
     revision: String,
     parts: Vec<Part>,
-    after: String,
     app: Option<PathBuf>,
     recheck: bool,
 }
@@ -180,7 +208,7 @@ fn read_job(file: &Path) -> Result<Job, String> {
     if parts.is_empty() || !dir.is_absolute() {
         return Err("the download list is not valid".into());
     }
-    Ok(Job { file: file.to_path_buf(), dir, repo: text(&j, "repo"), revision: text(&j, "revision"), parts, after: text(&j, "after"), app: Some(PathBuf::from(text(&j, "app"))).filter(|p| p.is_absolute()), recheck: j.bool_of("recheck").unwrap_or(false) })
+    Ok(Job { file: file.to_path_buf(), dir, repo: text(&j, "repo"), revision: text(&j, "revision"), parts, app: Some(PathBuf::from(text(&j, "app"))).filter(|p| p.is_absolute()), recheck: j.bool_of("recheck").unwrap_or(false) })
 }
 
 fn write_status(job: &Job, board: &Board, stage: &str, speed: f64, error: Option<&str>) -> bool {
@@ -602,11 +630,6 @@ fn work(job: &Job, board: &Board) -> Result<(), String> {
             let j = Json::obj().set("repo", job.repo.as_str()).set("revision", job.revision.as_str()).set("files", good.clone());
             swap_in(&list, j.to_string().as_bytes()).map_err(|e| disk_word(&e))?;
         }
-    }
-    if job.after == "deepseek" {
-        board.stage("preparing");
-        board.done.store(board.total, Ordering::Relaxed);
-        crate::deepseek::pack(&job.dir, &mut |_, _| {})?;
     }
     Ok(())
 }

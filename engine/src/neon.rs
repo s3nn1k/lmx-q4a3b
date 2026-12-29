@@ -62,12 +62,6 @@ ops! {
         asm!("fcvtl {0:v}.4s, {1:v}.4h", out(vreg) o, in(vreg) h, options(pure, nomem, nostack, preserves_flags));
         o
     }
-    narrow_half(f: __m128) -> int16x4_t {
-        let o: int16x4_t;
-        asm!("fcvtn {0:v}.4h, {1:v}.4s", out(vreg) o, in(vreg) f, options(pure, nomem, nostack, preserves_flags));
-        o
-    }
-
     _mm_loadu_si128(p: *const __m128i) -> __m128i { vld1q_s8(p as *const i8) }
     _mm_storeu_si128(p: *mut __m128i, v: __m128i) -> () { vst1q_s8(p as *mut i8, v) }
     _mm_store_si128(p: *mut __m128i, v: __m128i) -> () { vst1q_s8(p as *mut i8, v) }
@@ -221,7 +215,6 @@ ops! {
         let w = s16(v);
         __m256(widen_half(vget_low_s16(w)), widen_half(vget_high_s16(w)))
     }
-    _mm256_cvtps_ph(v: __m256, _round: i32) -> __m128i { of16(vcombine_s16(narrow_half(v.0), narrow_half(v.1))) }
     _mm256_fmadd_ps(a: __m256, b: __m256, c: __m256) -> __m256 { __m256(vfmaq_f32(c.0, a.0, b.0), vfmaq_f32(c.1, a.1, b.1)) }
 }
 
