@@ -30,6 +30,8 @@ void main() {
     uint tb = gl_WorkGroupID.y * 8u;
     U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
     U32 uw = U32(uvec2(p.tab.v[tb + 2u], p.tab.v[tb + 3u]));
+    uint kg = p.kind & 0xFFFFu;
+    uint ku = p.kind >> 16;
     uint ps = p.tab.v[tb + 6u];
     uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, 8u);
     if (pc == 0u) return;
@@ -49,8 +51,8 @@ void main() {
     for (uint j = gl_LocalInvocationID.x; j < nsub; j += 64u) {
         uint k0 = j * 32u;
         for (uint part = 0u; part < 4u; part++) {
-            dec8x(gw, p.grid, p.kind, p.cols, r, k0, part, vg);
-            dec8x(uw, p.grid, p.kind, p.cols, r, k0, part, vu);
+            dec8x(gw, p.grid, kg, p.cols, r, k0, part, vg);
+            dec8x(uw, p.grid, ku, p.cols, r, k0, part, vu);
             uint xo = k0 + part * 8u;
             for (uint t = 0u; t < pc; t++) {
                 float sg = 0.0;

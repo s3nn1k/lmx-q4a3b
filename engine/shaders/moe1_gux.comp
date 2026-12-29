@@ -44,6 +44,8 @@ void main() {
     uint tb = e * 8u;
     U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
     U32 uw = U32(uvec2(p.tab.v[tb + 2u], p.tab.v[tb + 3u]));
+    uint kg = p.kind & 0xFFFFu;
+    uint ku = p.kind >> 16;
     uint nsub = p.cols / 32u;
     for (uint i = tid; i < p.cols / 4u; i += 256u) {
         uint f = 4u * i;
@@ -74,8 +76,8 @@ void main() {
         [[unroll]] for (uint r = 0u; r < R; r++) {
             uint row = r0 + r;
             if (row < p.rows) {
-                ag[r] += xsub_r(p.kind, gw, p.grid, row, p.cols, j, xr);
-                au[r] += xsub_r(p.kind, uw, p.grid, row, p.cols, j, xr);
+                ag[r] += xsub_r(kg, gw, p.grid, row, p.cols, j, xr);
+                au[r] += xsub_r(ku, uw, p.grid, row, p.cols, j, xr);
             }
         }
     }

@@ -38,6 +38,12 @@
 - `models.json` для pi, сессия с инструментами, замер tok/s, prefill, RSS; README - 3 ч
 Статус: смержен
 
+### 7. GPU-эксперты для mixed-quant - ~/projects/personal/localmax
+Зависимости: 6
+Исполнитель: worker + reviewer
+- kind gate/up/down на слой, упаковка в push-constant, GU-шейдеры (включая apple), продюсеры DeepSeek, тест - полдня
+Статус: смержен
+
 ## Выкатка
 1. Запустить `lmx-engine api --model qwen4-35b-a3b --variant ud_iq2_xxs --context 131072 --port 8090` -> `GET /v1/models` отвечает, pi видит модель -> сессия в pi
 Откат: остановить процесс, убрать провайдера из `~/.pi/agent/models.json`

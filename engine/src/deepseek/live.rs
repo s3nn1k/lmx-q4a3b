@@ -3,6 +3,7 @@ use super::lut;
 use super::maths::{self, freqs, DIM, FF, HEADS, ITOP, LAYERS, NEXP, TOPK};
 use super::standin::Standins;
 use super::tiers::{key, Tiers};
+use crate::gmodel::pack_kinds;
 use crate::gpu::{self, small, Gpu, GpuWeight, Out, Push, MANY};
 use crate::kernels::{self, Q8K};
 use crate::pool;
@@ -902,7 +903,7 @@ impl Live {
             }
             self.tab.put(0, &tab);
             let t = self.tab.a;
-            let p = Push::new().addr(t).addr(x).addr(hh).addr(t).u32(DIM as u32).u32(FF as u32).u32(0).addr(self.grid).u32(kg).addr(t).u32(3).u32(0);
+            let p = Push::new().addr(t).addr(x).addr(hh).addr(t).u32(DIM as u32).u32(FF as u32).u32(0).addr(self.grid).u32(pack_kinds(kg, kg)).addr(t).u32(3).u32(0);
             self.g.dispatch2("ds_moe1_gux", &p, groups(FF, 8), hits.len() as u32);
             self.g.barrier();
             let p = Push::new().addr(t).addr(hh).addr(po).addr(t).u32(FF as u32).u32(DIM as u32).u32(hits.len() as u32).u32(0).addr(self.grid).u32(kd).addr(t).u32(3).u32(0);
@@ -941,7 +942,7 @@ impl Live {
         self.tab.put(2 << 18, &pw);
         self.tab.put(3 << 18, &per);
         let t = self.tab.a;
-        let p = Push::new().addr(t).addr(x).addr(t + (1 << 18)).addr(hh).u32(DIM as u32).u32(FF as u32).addr(self.grid).u32(kg).addr(t).u32(3).u32(0);
+        let p = Push::new().addr(t).addr(x).addr(t + (1 << 18)).addr(hh).u32(DIM as u32).u32(FF as u32).addr(self.grid).u32(pack_kinds(kg, kg)).addr(t).u32(3).u32(0);
         self.g.dispatch2("ds_moen_gu", &p, FF as u32, by.len() as u32);
         self.g.barrier();
         let p = Push::new().addr(t).addr(hh).addr(po).addr(t + (2 << 18)).u32(FF as u32).u32(DIM as u32).addr(self.grid).u32(kd).addr(t).u32(3).u32(0);

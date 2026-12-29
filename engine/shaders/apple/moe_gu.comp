@@ -43,6 +43,8 @@ void main() {
     uint tb = gl_WorkGroupID.y * 8u;
     U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
     U32 uw = U32(uvec2(p.tab.v[tb + 2u], p.tab.v[tb + 3u]));
+    uint kg = p.kind & 0xFFFFu;
+    uint ku = p.kind >> 16;
     uint ps = p.tab.v[tb + 6u];
     uint pc = p.tab.v[tb + 7u] & 0xFFFFu;
     uint ex = p.tab.v[tb + 7u] >> 16;
@@ -69,8 +71,8 @@ void main() {
     float u[8];
     for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
         if (has_w) {
-            dec8x(gw, p.grid, p.kind, p.cols, wrow, k0, part, v);
-            dec8x(uw, p.grid, p.kind, p.cols, wrow, k0, part, u);
+            dec8x(gw, p.grid, kg, p.cols, wrow, k0, part, v);
+            dec8x(uw, p.grid, ku, p.cols, wrow, k0, part, u);
         } else {
             for (uint e = 0u; e < 8u; e++) {
                 v[e] = 0.0;
