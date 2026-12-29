@@ -1,9 +1,11 @@
 use crate::ipc;
 use crate::json::{self, Json};
 use crate::runtime;
-use std::net::{TcpListener, TcpStream};
+use std::io::Read;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use super::http;
 use super::openai;
 
@@ -43,6 +45,50 @@ struct CaptureGuard;
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
         ipc::release();
+    }
+}
+
+struct ClientWatch {
+    done: Arc<AtomicBool>,
+    socket: TcpStream,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ClientWatch {
+    fn start(socket: TcpStream, cancel: Arc<AtomicBool>) -> Result<ClientWatch, String> {
+        let reader = socket.try_clone().map_err(|e| format!("cannot clone connection: {e}"))?;
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&done);
+        let handle = std::thread::spawn(move || watch_client(reader, finished, cancel));
+        Ok(ClientWatch { done, socket, handle: Some(handle) })
+    }
+}
+
+impl Drop for ClientWatch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn watch_client(mut reader: TcpStream, done: Arc<AtomicBool>, cancel: Arc<AtomicBool>) {
+    let mut byte = [0u8; 1];
+    loop {
+        if done.load(Ordering::SeqCst) {
+            return;
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !done.load(Ordering::SeqCst) {
+        cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -136,10 +182,19 @@ fn chat(stream: TcpStream, server: &Server, body: &[u8]) -> Result<(), String> {
     let _active = server.active.lock().unwrap_or_else(|e| e.into_inner());
     let sequence = server.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     let generation_id = format!("api-{sequence}");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cloned = stream.as_ref().map(TcpStream::try_clone);
+    let _watch = match cloned {
+        Some(Ok(socket)) => match ClientWatch::start(socket, Arc::clone(&cancel)) {
+            Ok(watch) => watch,
+            Err(e) => return respond_failure(&mut stream, 500, &e),
+        },
+        Some(Err(e)) => return respond_failure(&mut stream, 500, &format!("cannot clone connection: {e}")),
+        None => return respond_failure(&mut stream, 500, "connection is already closed"),
+    };
     let (events_tx, events_rx) = mpsc::channel();
     ipc::capture(events_tx.clone());
     let _capture = CaptureGuard;
-    let cancel = Arc::new(AtomicBool::new(false));
     let engine = Arc::clone(&server.engine);
     let params = openai::gen_params(&request, server.turbo);
     let worker_id = generation_id.clone();
@@ -149,7 +204,7 @@ fn chat(stream: TcpStream, server: &Server, body: &[u8]) -> Result<(), String> {
         runtime::generate(engine, worker_id.clone(), request.messages, params, worker_cancel);
         let _ = events_tx.send(Json::obj().set("type", "generation_finished").set("id", worker_id.as_str()));
     });
-    let state = openai::StreamState::new(format!("chatcmpl-{sequence}"), server.model.clone(), openai::unix_now());
+    let mut state = openai::StreamState::new(format!("chatcmpl-{sequence}"), server.model.clone(), openai::unix_now());
     let mut writer: Option<http::ChunkedWriter<TcpStream>> = None;
     loop {
         let event = match events_rx.recv() {
@@ -159,11 +214,16 @@ fn chat(stream: TcpStream, server: &Server, body: &[u8]) -> Result<(), String> {
         if event.str_of("id") != Some(generation_id.as_str()) {
             continue;
         }
+        if cancel.load(Ordering::Relaxed) {
+            drain_generation(&events_rx, &generation_id);
+            return Ok(());
+        }
         match event.str_of("type").unwrap_or("") {
             "tokens" => {
                 let think = event.bool_of("think").unwrap_or(false);
+                let redo = event.bool_of("redo").unwrap_or(false);
                 let text = event.str_of("text").unwrap_or("");
-                let Some(chunk) = state.content_chunk(think, text) else { continue };
+                let Some(chunk) = state.token_chunk(think, redo, text) else { continue };
                 if let Err(e) = ensure_sse(&mut writer, &mut stream, &state) {
                     cancel.store(true, Ordering::Relaxed);
                     drain_generation(&events_rx, &generation_id);
@@ -185,7 +245,7 @@ fn chat(stream: TcpStream, server: &Server, body: &[u8]) -> Result<(), String> {
                     return Err(e);
                 }
                 if let Some(writer) = writer.as_mut() {
-                    let final_chunk = state.final_chunk(openai::finish_reason(&event));
+                    let final_chunk = state.final_chunk(openai::finish_reason(&event), &openai::usage_of(&event));
                     let payload = format!("{}{}", openai::sse_data(&final_chunk), openai::SSE_DONE);
                     if let Err(e) = writer.write_chunk(payload.as_bytes()).and_then(|_| writer.finish()) {
                         drain_generation(&events_rx, &generation_id);
@@ -209,6 +269,60 @@ fn chat(stream: TcpStream, server: &Server, body: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_until(limit: Duration, ready: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if ready() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ready()
+    }
+
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn client_close_sets_cancel() {
+        let (client, server) = connected_pair();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let watch = ClientWatch::start(server, Arc::clone(&cancel)).unwrap();
+        drop(client);
+        assert!(wait_until(Duration::from_secs(2), || cancel.load(Ordering::Relaxed)));
+        drop(watch);
+    }
+
+    #[test]
+    fn client_watch_drop_does_not_set_cancel() {
+        let (_client, server) = connected_pair();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let watch = ClientWatch::start(server, Arc::clone(&cancel)).unwrap();
+        drop(watch);
+        assert!(!cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn drain_generation_stops_on_own_generation_finished() {
+        let (events, received) = mpsc::channel();
+        events.send(json::parse(r#"{"type":"tokens","id":"other"}"#).unwrap()).unwrap();
+        events.send(json::parse(r#"{"type":"generation_finished","id":"other"}"#).unwrap()).unwrap();
+        events.send(json::parse(r#"{"type":"tokens","id":"api-1","text":"late"}"#).unwrap()).unwrap();
+        events.send(json::parse(r#"{"type":"generation_finished","id":"api-1"}"#).unwrap()).unwrap();
+        events.send(json::parse(r#"{"type":"tokens","id":"api-1"}"#).unwrap()).unwrap();
+        drain_generation(&received, "api-1");
+        assert!(received.try_recv().is_ok());
+        assert!(received.try_recv().is_err());
+        drop(events);
+        drain_generation(&received, "api-1");
+    }
 
     #[test]
     fn routes_known_paths_and_methods() {
