@@ -12,7 +12,7 @@
 Зависимости: нет
 Исполнитель: main
 - Qwen4 Compact 2-bit (23.4 ГБ) и turbo-драфтер (790 МБ) в `~/Library/Application Support/LocalMaxxer/models/qwen4-35b-a3b/` со сверкой sha256 - 1 ч
-Статус: в работе
+Статус: смержен
 
 ### 3. `lmx-engine api`: транспорт и базовый стрим - ~/projects/personal/localmax
 Зависимости: 1
@@ -24,13 +24,13 @@
 Зависимости: 3
 Исполнитель: worker + reviewer
 - `reasoning_content` из `tokens.think`, `redo`-дельта, `usage` из `done.stats`, обрыв клиента -> cancel, unit-тесты - полдня
-Статус: в работе
+Статус: смержен
 
 ### 5. Tools - ~/projects/personal/localmax
 Зависимости: 4
 Исполнитель: worker + reviewer
 - поле `tools` в `generate` -> шаблон с инструментами; `tool_calls` в SSE и `finish_reason`; маппинг истории OpenAI - полдня
-Статус: todo
+Статус: в работе
 
 ### 6. Подключение к pi и замер - ~/projects/personal/localmax
 Зависимости: 5
