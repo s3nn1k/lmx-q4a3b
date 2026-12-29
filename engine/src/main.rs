@@ -1,3 +1,4 @@
+mod api;
 mod catalog;
 mod desktop;
 mod turbo;
@@ -1544,9 +1545,15 @@ fn main() {
             }
         }
 
+        Some("api") => {
+            if let Err(e) = api::run(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Some("--version") => println!("lmx-engine {VERSION} (protocol {PROTOCOL})"),
         Some(other) => {
-            eprintln!("unknown command '{other}'. Use: serve | probe | bench | simulate | --version");
+            eprintln!("unknown command '{other}'. Use: serve | api | probe | bench | simulate | --version");
             std::process::exit(2);
         }
     }
