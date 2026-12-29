@@ -21,11 +21,68 @@ pub fn parse_chat(body: &Json) -> Result<ChatRequest, String> {
     if !valid_roles {
         return Err("messages must use roles user, assistant, system or tool".into());
     }
-    let messages = runtime::parse_messages(body);
+    let normalized = Json::obj().set("messages", Json::Arr(normalized_messages(items)?));
+    let messages = runtime::parse_messages(&normalized);
     let tools = engine_tools(body.get("tools"))?;
     let max_tokens = body.num_of("max_tokens").or_else(|| body.num_of("max_completion_tokens")).map(|value| value.max(1.0) as usize).unwrap_or(usize::MAX);
     let effort = effort_of(body.str_of("reasoning_effort"))?;
     Ok(ChatRequest { messages, max_tokens, effort, tools })
+}
+
+fn normalized_messages(items: &[Json]) -> Result<Vec<Json>, String> {
+    let mut messages = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        messages.push(normalized_message(item, index)?);
+    }
+    Ok(messages)
+}
+
+fn normalized_message(item: &Json, index: usize) -> Result<Json, String> {
+    let content = message_content(item.get("content"), index)?;
+    let Json::Obj(pairs) = item else { unreachable!() };
+    let mut normalized = Vec::with_capacity(pairs.len() + 1);
+    let mut content_set = false;
+    for (key, value) in pairs {
+        if key == "content" {
+            normalized.push((key.clone(), Json::Str(content.clone())));
+            content_set = true;
+        } else {
+            normalized.push((key.clone(), value.clone()));
+        }
+    }
+    if !content_set {
+        normalized.push(("content".to_string(), Json::Str(content)));
+    }
+    Ok(Json::Obj(normalized))
+}
+
+fn message_content(content: Option<&Json>, index: usize) -> Result<String, String> {
+    match content {
+        None | Some(Json::Null) => Ok(String::new()),
+        Some(Json::Str(text)) => Ok(text.clone()),
+        Some(Json::Arr(parts)) => content_parts(parts, index),
+        Some(_) => Err(format!("messages[{index}].content must be a string or an array of text parts")),
+    }
+}
+
+fn content_parts(parts: &[Json], index: usize) -> Result<String, String> {
+    let mut text = String::new();
+    for (part_index, part) in parts.iter().enumerate() {
+        let Json::Obj(_) = part else {
+            return Err(format!("messages[{index}].content[{part_index}] must be an object"));
+        };
+        let kind = match part.get("type") {
+            Some(Json::Str(kind)) => kind.as_str(),
+            Some(_) => return Err(format!("messages[{index}].content[{part_index}].type must be a string")),
+            None => return Err(format!("messages[{index}].content[{part_index}].type is required")),
+        };
+        if kind != "text" {
+            return Err(format!("messages[{index}].content[{part_index}].type '{kind}' is not supported; only text parts are accepted"));
+        }
+        let piece = part.str_of("text").ok_or_else(|| format!("messages[{index}].content[{part_index}].text must be a string"))?;
+        text.push_str(piece);
+    }
+    Ok(text)
 }
 
 fn engine_tools(tools: Option<&Json>) -> Result<Option<String>, String> {
@@ -269,6 +326,94 @@ mod tests {
         assert_eq!(parsed.messages[1].content, "hi");
         assert_eq!(parsed.max_tokens, usize::MAX);
         assert_eq!(parsed.effort, Effort::Off);
+    }
+
+    #[test]
+    fn normalizes_pi_request_with_text_parts_and_tools() {
+        let parsed = request(
+            r#"{"stream":true,"messages":[{"role":"system","content":"be brief"},{"role":"user","content":[{"type":"text","text":"hi"}]}],"tools":[{"type":"function","function":{"name":"get_time","description":"Clock","parameters":{"type":"object","properties":{}}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[0].content, "be brief");
+        assert_eq!(parsed.messages[1].content, "hi");
+        assert!(parsed.tools.as_deref().unwrap().contains("\"name\":\"get_time\""));
+    }
+
+    #[test]
+    fn concatenates_text_parts_and_normalizes_every_role() {
+        let parsed = request(
+            r#"{"stream":true,"messages":[{"role":"system","content":[{"type":"text","text":"sys "},{"type":"text","text":"prompt"}]},{"role":"user","content":[{"type":"text","text":"hel"},{"type":"text","text":"lo"}]},{"role":"assistant","content":[{"type":"text","text":"reply"}]},{"role":"tool","content":[{"type":"text","text":"sunny"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.messages[0].content, "sys prompt");
+        assert_eq!(parsed.messages[1].content, "hello");
+        assert_eq!(parsed.messages[2].content, "reply");
+        assert_eq!(parsed.messages[3].content, "sunny");
+    }
+
+    #[test]
+    fn empty_null_and_missing_content_become_empty_string() {
+        let parsed = request(r#"{"stream":true,"messages":[{"role":"user","content":[]},{"role":"assistant","content":null},{"role":"system"},{"role":"user","content":""}]}"#).unwrap();
+        assert_eq!(parsed.messages.len(), 4);
+        assert!(parsed.messages.iter().all(|message| message.content.is_empty()));
+    }
+
+    #[test]
+    fn rejects_unsupported_content_parts_and_types() {
+        let with_messages = |messages: &str| {
+            let raw = format!(r#"{{"stream":true,"messages":{messages}}}"#);
+            request(&raw).err()
+        };
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:"}}]}]"#).as_deref(),
+            Some("messages[0].content[1].type 'image_url' is not supported; only text parts are accepted")
+        );
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":[{"type":"audio","data":"..."}]}]"#).as_deref(),
+            Some("messages[0].content[0].type 'audio' is not supported; only text parts are accepted")
+        );
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":[{"type":"toolCall","name":"x"}]}]"#).as_deref(),
+            Some("messages[0].content[0].type 'toolCall' is not supported; only text parts are accepted")
+        );
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":["hi"]}]"#).as_deref(),
+            Some("messages[0].content[0] must be an object")
+        );
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":[null]}]"#).as_deref(),
+            Some("messages[0].content[0] must be an object")
+        );
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":[{"text":"no type"}]}]"#).as_deref(),
+            Some("messages[0].content[0].type is required")
+        );
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":[{"type":"text"}]}]"#).as_deref(),
+            Some("messages[0].content[0].text must be a string")
+        );
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":42}]"#).as_deref(),
+            Some("messages[0].content must be a string or an array of text parts")
+        );
+        assert_eq!(
+            with_messages(r#"[{"role":"user","content":{"type":"text","text":"hi"}}]"#).as_deref(),
+            Some("messages[0].content must be a string or an array of text parts")
+        );
+    }
+
+    #[test]
+    fn keeps_string_tool_content_and_reasoning_field() {
+        let parsed = request(
+            r#"{"stream":true,"messages":[{"role":"user","content":"weather?"},{"role":"assistant","content":null,"reasoning":"lookup","tool_calls":[{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_0","content":"sunny"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.messages[1].content, "");
+        assert_eq!(parsed.messages[1].reasoning, "lookup");
+        assert_eq!(parsed.messages[1].tool_calls.len(), 1);
+        assert_eq!(parsed.messages[2].role, "tool");
+        assert_eq!(parsed.messages[2].content, "sunny");
     }
 
     #[test]
