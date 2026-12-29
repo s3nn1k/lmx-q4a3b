@@ -14,20 +14,26 @@
 - Qwen4 Compact 2-bit (23.4 ГБ) и turbo-драфтер (790 МБ) в `~/Library/Application Support/LocalMaxxer/models/qwen4-35b-a3b/` со сверкой sha256 - 1 ч
 Статус: в работе
 
-### 3. `lmx-engine api` без tools - ~/projects/personal/localmax
+### 3. `lmx-engine api`: транспорт и базовый стрим - ~/projects/personal/localmax
 Зависимости: 1
 Исполнитель: worker + reviewer
-- подкоманда `api`: HTTP/1.1 на 127.0.0.1, `/v1/models`, `/v1/chat/completions` SSE (content, reasoning_content, usage), отмена, `--context` при загрузке модели - полдня
+- подкоманда `api`: CLI, загрузка модели с `--context`, std HTTP/1.1, `/v1/models`, `/v1/chat/completions` SSE (content, finish stop/length, `[DONE]`), ошибки 400/404/405/500, unit-тесты - полдня
+Статус: смержен
+
+### 4. `api`: reasoning, redo, usage, отмена - ~/projects/personal/localmax
+Зависимости: 3
+Исполнитель: worker + reviewer
+- `reasoning_content` из `tokens.think`, `redo`-дельта, `usage` из `done.stats`, обрыв клиента -> cancel, unit-тесты - полдня
 Статус: в работе
 
-### 4. Tools - ~/projects/personal/localmax
-Зависимости: 3
+### 5. Tools - ~/projects/personal/localmax
+Зависимости: 4
 Исполнитель: worker + reviewer
 - поле `tools` в `generate` -> шаблон с инструментами; `tool_calls` в SSE и `finish_reason`; маппинг истории OpenAI - полдня
 Статус: todo
 
-### 5. Подключение к pi и замер - ~/projects/personal/localmax
-Зависимости: 4
+### 6. Подключение к pi и замер - ~/projects/personal/localmax
+Зависимости: 5
 Исполнитель: main
 - `models.json` для pi, сессия с инструментами, замер tok/s, prefill, RSS; README - 3 ч
 Статус: todo
