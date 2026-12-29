@@ -44,8 +44,8 @@ LMX_MODELS="$HOME/Library/Application Support/LocalMaxxer/models" ./engine/targe
 {
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
-    "localmaxxer": {
-      "name": "LocalMaxxer (local)",
+    "localmax": {
+      "name": "localmax",
       "baseUrl": "http://127.0.0.1:8090/v1",
       "api": "openai-completions",
       "apiKey": "local",
@@ -73,7 +73,7 @@ LMX_MODELS="$HOME/Library/Application Support/LocalMaxxer/models" ./engine/targe
 }
 ```
 
-Затем `pi --provider localmaxxer --model qwen4-35b-a3b`.
+Затем `pi --provider localmax --model qwen4-35b-a3b`.
 
 ## Замеры M1 Pro 16 ГБ, macOS 27, контекст 131072
 
