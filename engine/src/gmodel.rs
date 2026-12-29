@@ -17,6 +17,26 @@ const KV_OWN: usize = usize::MAX;
 const LATE_HEAD: usize = 64;
 pub const LATE: &str = "the processor was late for the graphics card";
 
+fn kvq_select(hd: usize, fp16: bool, q4: bool) -> u32 {
+    if hd % 64 != 0 || fp16 {
+        return 0;
+    }
+    if q4 {
+        return 2;
+    }
+    1
+}
+
+fn kv_row_words(hd: usize, nkv: usize, kvq: u32) -> usize {
+    let per_head = match kvq {
+        0 => hd / 2,
+        1 => hd / 4 + hd / 64,
+        2 => hd / 8 + hd / 64,
+        _ => unreachable!(),
+    };
+    nkv * per_head
+}
+
 pub struct Rows {
     at: *const f32,
     vocab: usize,
@@ -142,7 +162,7 @@ pub struct GpuModel {
     streamed: u64,
     kv_pt: usize,
     kv_row: usize,
-    kv_q8: bool,
+    kvq: u32,
     kv_page_bytes: u64,
     kv_pages: usize,
     kv_slot: Vec<Vec<usize>>,
@@ -508,8 +528,8 @@ impl GpuModel {
             tp,
             brope: NB * (dm.r + dm.rd + dm.pe + dm.h) + meta_len,
         };
-        let kv_q8 = dm.hd % 64 == 0 && std::env::var("LMX_KVF16").is_err();
-        let kv_row = (0..c.n_layer).map(|l| { let (hd, nkv) = if c.gemma { (c.head_dims[l], c.kv_heads[l]) } else { (dm.hd, dm.nkv) }; if kv_q8 { nkv * (hd + hd / 16) } else { nkv * hd * 2 } }).max().unwrap_or(0);
+        let kvq = kvq_select(dm.hd, std::env::var("LMX_KVF16").is_ok(), std::env::var("LMX_KV_Q4").is_ok());
+        let kv_row = (0..c.n_layer).map(|l| { let (hd, nkv) = if c.gemma { (c.head_dims[l], c.kv_heads[l]) } else { (dm.hd, dm.nkv) }; kv_row_words(hd, nkv, kvq) * 4 }).max().unwrap_or(0);
         let min_slot = (0..c.n_layer).map(|l| cpu.expert_bytes(moe_l(l), 0).iter().map(|p| p.len()).sum::<usize>()).min().unwrap_or(0);
         let kv_pt = ((min_slot.next_multiple_of(256) / (2 * kv_row)) / 4 * 4).max(64);
         let kv_page_bytes = (kv_pt * 2 * kv_row) as u64;
@@ -728,7 +748,7 @@ impl GpuModel {
             exp_cap: cap,
             kv_pt,
             kv_row,
-            kv_q8,
+            kvq,
             kv_page_bytes,
             kv_pages: 0,
             kv_slot: Vec::new(),
@@ -901,7 +921,7 @@ impl GpuModel {
     }
 
     pub fn shape(&self, pos: usize) -> Vec<u64> {
-        let mut v = vec![self.kv_pt as u64, self.kv_row as u64, self.kv_q8 as u64, self.drafter.is_some() as u64, self.tap_mode as u64, pos as u64];
+        let mut v = vec![self.kv_pt as u64, self.kv_row as u64, self.kvq as u64, self.drafter.is_some() as u64, self.tap_mode as u64, pos as u64];
         v.extend(self.state_bytes.iter().map(|s| s.1));
         v
     }
@@ -1460,7 +1480,7 @@ impl GpuModel {
             .u32(dm.rd as u32)
             .f32(eps)
             .u32(self.kv_pt as u32)
-            .u32(self.kv_q8 as u32)
+            .u32(self.kvq)
             .u32((self.w[&format!("blk.{l}.attn_q.weight")].rows == 2 * dm.nh * dm.hd) as u32)
             .u32(donorm as u32)
             .u32(gemma as u32)
@@ -1483,7 +1503,7 @@ impl GpuModel {
             .f32(scale)
             .u32(dm.nh as u32)
             .u32(self.kv_pt as u32)
-            .u32(self.kv_q8 as u32)
+            .u32(self.kvq)
             .u32(win as u32)
             .addr(sinks.unwrap_or(q.a))
             .u32(sinks.is_some() as u32);
@@ -1509,13 +1529,13 @@ impl GpuModel {
                 .f32(scale)
                 .u32(nsel as u32)
                 .u32(self.kv_pt as u32)
-                .u32(self.kv_q8 as u32)
+                .u32(self.kvq)
                 .u32(wk0 as u32);
             self.g.dispatch2("attn_dec", &p, dm.nh as u32, ns as u32);
             self.g.barrier();
             let p = Push::new().addr(part.a).addr(gate.a).addr(o.a).u32(dm.hd as u32).u32(ns as u32).addr(sinks.unwrap_or(part.a)).u32(sinks.is_some() as u32);
             self.g.dispatch("attn_comb", &p, dm.nh as u32);
-        } else if self.split && n <= ZT && sinks.is_none() {
+        } else if self.split && self.kvq == 1 && n <= ZT && sinks.is_none() {
             self.split_attn(kc.a, vc.a, pos0, n, win, scale);
         } else if dm.nh / dm.nkv <= 8 && dm.hd <= 512 && std::env::var("LMX_OLDATTN").is_err() {
             self.g.dispatch("attn_gqa", &p, (n * dm.nkv) as u32);
@@ -1874,7 +1894,7 @@ impl GpuModel {
                 self.share_max = (0.5 * old / new.max(1e-9)) as f32;
             }
         }
-        let fits = self.idx.is_some() && self.kv_q8 && dm.hd == 256 && dm.nh / dm.nkv <= 8 && !self.cpu.cfg.gemma && self.s("q").a % 16 == 0 && (self.kv_pt * self.kv_row) % 16 == 0 && self.slots.iter().all(|s| s.0 % 16 == 0);
+        let fits = self.idx.is_some() && self.kvq == 1 && dm.hd == 256 && dm.nh / dm.nkv <= 8 && !self.cpu.cfg.gemma && self.s("q").a % 16 == 0 && (self.kv_pt * self.kv_row) % 16 == 0 && self.slots.iter().all(|s| s.0 % 16 == 0);
         if fits && !self.slots.is_empty() {
             let pages = MAX_KEYS.div_ceil(self.kv_pt) + 1;
             let far = (self.kv_pt * self.kv_row) as u64;
@@ -3559,6 +3579,21 @@ mod tests {
                 assert_eq!(pack_kinds(gate, gate), gate | (gate << 16));
             }
         }
+    }
+
+    #[test]
+    fn kv_mode_and_row_words() {
+        assert_eq!(kvq_select(256, false, false), 1);
+        assert_eq!(kvq_select(256, false, true), 2);
+        assert_eq!(kvq_select(256, true, true), 0);
+        assert_eq!(kvq_select(256, true, false), 0);
+        assert_eq!(kvq_select(96, false, true), 0);
+        assert_eq!(kvq_select(96, false, false), 0);
+        assert_eq!(kv_row_words(256, 4, 0), 512);
+        assert_eq!(kv_row_words(256, 4, 1), 272);
+        assert_eq!(kv_row_words(256, 4, 2), 144);
+        assert!(kv_row_words(256, 4, 2) < kv_row_words(256, 4, 1));
+        assert!(kv_row_words(256, 4, 1) < kv_row_words(256, 4, 0));
     }
 
     #[test]

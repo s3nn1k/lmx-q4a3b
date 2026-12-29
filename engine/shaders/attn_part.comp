@@ -92,8 +92,8 @@ void main() {
             uvec4 wb = kr.v[2u * b + 1u];
             uint q0 = ha + b * 8u;
             uint q1 = q0 + 64u;
-            vec4 x0 = kv_q4(wa.x), x1 = kv_q4(wa.y), x2 = kv_q4(wa.z), x3 = kv_q4(wa.w);
-            vec4 x4 = kv_q4(wb.x), x5 = kv_q4(wb.y), x6 = kv_q4(wb.z), x7 = kv_q4(wb.w);
+            vec4 x0 = kv_q8x4(wa.x), x1 = kv_q8x4(wa.y), x2 = kv_q8x4(wa.z), x3 = kv_q8x4(wa.w);
+            vec4 x4 = kv_q8x4(wb.x), x5 = kv_q8x4(wb.y), x6 = kv_q8x4(wb.z), x7 = kv_q8x4(wb.w);
             float b0 = dot(x0, qs[q0]) + dot(x1, qs[q0 + 1u]) + dot(x2, qs[q0 + 2u]) + dot(x3, qs[q0 + 3u]) + dot(x4, qs[q0 + 4u]) + dot(x5, qs[q0 + 5u]) + dot(x6, qs[q0 + 6u]) + dot(x7, qs[q0 + 7u]);
             float b1 = dot(x0, qs[q1]) + dot(x1, qs[q1 + 1u]) + dot(x2, qs[q1 + 2u]) + dot(x3, qs[q1 + 3u]) + dot(x4, qs[q1 + 4u]) + dot(x5, qs[q1 + 5u]) + dot(x6, qs[q1 + 6u]) + dot(x7, qs[q1 + 7u]);
             float sc = unpackHalf2x16(sw[b >> 1] >> (16u * (b & 1u))).x;

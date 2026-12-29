@@ -82,20 +82,35 @@ void main() {
         uint kb = kv_row(kp[t], p.pt, p.n_kv, kvh, hw);
         KVP kr = kv_page(p.kc, kp[t], p.pt);
         float acc = 0.0;
-        if (p.kvq == 0u) {
-            for (uint i = 0; i < hw; i++) {
-                vec2 kk = unpackHalf2x16(kr.v[kb + i]);
-                acc += qv[2u * i] * kk.x + qv[2u * i + 1u] * kk.y;
-            }
-        } else {
-            for (uint blk = 0u; blk < p.hd / 32u; blk++) {
-                float s8 = 0.0;
-                for (uint w8 = 0u; w8 < 8u; w8++) {
-                    uint qi = blk * 32u + w8 * 4u;
-                    s8 += dot(kv_q4(kr.v[kb + blk * 8u + w8]), vec4(qv[qi], qv[qi + 1u], qv[qi + 2u], qv[qi + 3u]));
+        switch (p.kvq) {
+            case 0u:
+                for (uint i = 0; i < hw; i++) {
+                    vec2 kk = unpackHalf2x16(kr.v[kb + i]);
+                    acc += qv[2u * i] * kk.x + qv[2u * i + 1u] * kk.y;
                 }
-                acc += kv_scale(kr, kb, p.hd, blk) * s8;
-            }
+                break;
+            case 1u:
+                for (uint blk = 0u; blk < p.hd / 32u; blk++) {
+                    float s8 = 0.0;
+                    for (uint w8 = 0u; w8 < 8u; w8++) {
+                        uint qi = blk * 32u + w8 * 4u;
+                        s8 += dot(kv_q8x4(kr.v[kb + blk * 8u + w8]), vec4(qv[qi], qv[qi + 1u], qv[qi + 2u], qv[qi + 3u]));
+                    }
+                    acc += kv_scale(kr, kb, p.hd, blk, p.kvq) * s8;
+                }
+                break;
+            default:
+                for (uint blk = 0u; blk < p.hd / 32u; blk++) {
+                    float s4 = 0.0;
+                    for (uint w4 = 0u; w4 < 4u; w4++) {
+                        uint qw = kr.v[kb + blk * 4u + w4];
+                        uint qi = blk * 32u + w4 * 8u;
+                        s4 += dot(kv_q4x4(qw, 0u), vec4(qv[qi], qv[qi + 1u], qv[qi + 2u], qv[qi + 3u]));
+                        s4 += dot(kv_q4x4(qw, 1u), vec4(qv[qi + 4u], qv[qi + 5u], qv[qi + 6u], qv[qi + 7u]));
+                    }
+                    acc += kv_scale(kr, kb, p.hd, blk, p.kvq) * s4;
+                }
+                break;
         }
         s = acc * p.scale;
     }
