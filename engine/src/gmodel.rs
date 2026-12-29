@@ -246,6 +246,10 @@ fn groups(n: usize, per: usize) -> u32 {
     n.div_ceil(per) as u32
 }
 
+fn env_f32(name: &str, default: f32, lo: f32, hi: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(lo, hi)).unwrap_or(default)
+}
+
 pub(crate) fn pack_kinds(gate: u32, up: u32) -> u32 {
     (gate & 0xFFFF) | (up << 16)
 }
@@ -765,8 +769,8 @@ impl GpuModel {
             easy: 2,
             late_run: false,
             marks: Vec::new(),
-            late_share: 0.2,
-            late_cap: 0.35,
+            late_share: env_f32("LMX_LATE_SHARE", 0.2, 0.0, 1.0),
+            late_cap: env_f32("LMX_LATE_CAP", 0.35, 0.0, 1.0),
             lag: 3,
             swap_most: 12,
             share: 2,
@@ -3555,5 +3559,23 @@ mod tests {
                 assert_eq!(pack_kinds(gate, gate), gate | (gate << 16));
             }
         }
+    }
+
+    #[test]
+    fn env_f32_parses_clamps_and_falls_back() {
+        let name = "LMX_TEST_ENV_F32";
+        std::env::remove_var(name);
+        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.2);
+        std::env::set_var(name, "0.6");
+        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.6);
+        std::env::set_var(name, "junk");
+        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.2);
+        std::env::set_var(name, "1.7");
+        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 1.0);
+        std::env::set_var(name, "-0.5");
+        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.0);
+        std::env::set_var(name, "NaN");
+        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.2);
+        std::env::remove_var(name);
     }
 }

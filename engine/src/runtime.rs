@@ -1260,6 +1260,13 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
             ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("calls", calls_json(&t.calls)).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, tools, t.n))));
+            if std::env::var("LMX_STATS").is_ok() {
+                let mut gpu = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(st) = gpu.as_mut() {
+                    let line = st.model.take_stats(t.n);
+                    ipc::log("info", format!("stats: {line}"));
+                }
+            }
         }
         Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
     }
