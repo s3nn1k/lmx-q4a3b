@@ -17,14 +17,14 @@ const KV_OWN: usize = usize::MAX;
 const LATE_HEAD: usize = 64;
 pub const LATE: &str = "the processor was late for the graphics card";
 
-fn kvq_select(hd: usize, fp16: bool, q4: bool) -> u32 {
+fn kvq_select(hd: usize, fp16: bool, q8: bool) -> u32 {
     if hd % 64 != 0 || fp16 {
         return 0;
     }
-    if q4 {
-        return 2;
+    if q8 {
+        return 1;
     }
-    1
+    2
 }
 
 fn kv_row_words(hd: usize, nkv: usize, kvq: u32) -> usize {
@@ -528,7 +528,7 @@ impl GpuModel {
             tp,
             brope: NB * (dm.r + dm.rd + dm.pe + dm.h) + meta_len,
         };
-        let kvq = kvq_select(dm.hd, std::env::var("LMX_KVF16").is_ok(), std::env::var("LMX_KV_Q4").is_ok());
+        let kvq = kvq_select(dm.hd, std::env::var("LMX_KVF16").is_ok(), std::env::var("LMX_KV_Q8").is_ok());
         let kv_row = (0..c.n_layer).map(|l| { let (hd, nkv) = if c.gemma { (c.head_dims[l], c.kv_heads[l]) } else { (dm.hd, dm.nkv) }; kv_row_words(hd, nkv, kvq) * 4 }).max().unwrap_or(0);
         let min_slot = (0..c.n_layer).map(|l| cpu.expert_bytes(moe_l(l), 0).iter().map(|p| p.len()).sum::<usize>()).min().unwrap_or(0);
         let kv_pt = ((min_slot.next_multiple_of(256) / (2 * kv_row)) / 4 * 4).max(64);
@@ -3583,8 +3583,8 @@ mod tests {
 
     #[test]
     fn kv_mode_and_row_words() {
-        assert_eq!(kvq_select(256, false, false), 1);
-        assert_eq!(kvq_select(256, false, true), 2);
+        assert_eq!(kvq_select(256, false, false), 2);
+        assert_eq!(kvq_select(256, false, true), 1);
         assert_eq!(kvq_select(256, true, true), 0);
         assert_eq!(kvq_select(256, true, false), 0);
         assert_eq!(kvq_select(96, false, true), 0);

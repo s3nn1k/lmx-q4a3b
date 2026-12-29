@@ -9,7 +9,7 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-pub const DEFAULT_CONTEXT: usize = 131072;
+pub const DEFAULT_CONTEXT: usize = 262144;
 const DEFAULT_PORT: u16 = 8090;
 const DEFAULT_HOST: &str = "127.0.0.1";
 const MIN_CONTEXT: usize = 2048;
@@ -104,7 +104,7 @@ mod tests {
         let config = parse_args(&args(&["--model", "qwen4-35b-a3b"])).unwrap();
         assert_eq!(config.model, "qwen4-35b-a3b");
         assert_eq!(config.variant, None);
-        assert_eq!(config.context, 131072);
+        assert_eq!(config.context, 262144);
         assert_eq!(config.port, 8090);
         assert_eq!(config.host, "127.0.0.1");
         assert!(config.turbo);

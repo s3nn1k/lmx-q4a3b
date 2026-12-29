@@ -27,9 +27,12 @@ LMX_GLSLANG=/opt/homebrew/bin/glslang MACOSX_DEPLOYMENT_TARGET=13.0 cargo build 
 ## Запуск
 
 ```sh
-LMX_MODELS="$HOME/Library/Application Support/LocalMaxxer/models" ./engine/target/release/lmx-engine api --model qwen4-35b-a3b --variant ud_iq2_xxs --context 131072 --port 8090
+LMX_MODELS="$HOME/Library/Application Support/LocalMaxxer/models" ./engine/target/release/lmx-engine api --model qwen4-35b-a3b --variant ud_iq2_xxs --port 8090
 ```
 
+- контекст по умолчанию 262144, `--context` меняет его в диапазоне
+  2048..1048576;
+- KV-кеш по умолчанию q4, `LMX_KV_Q8=1` включает q8, `LMX_KVF16=1` - fp16;
 - готовность -> JSON-строка `{"event":"ready",...}` в stdout, дальше сервер
   слушает порт и выполняет один запрос за раз;
 - `GET /v1/models` -> список моделей;
@@ -56,7 +59,7 @@ LMX_MODELS="$HOME/Library/Application Support/LocalMaxxer/models" ./engine/targe
           "reasoning": true,
           "input": ["text"],
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-          "contextWindow": 131072,
+          "contextWindow": 262144,
           "maxTokens": 8192,
           "thinkingLevelMap": {
             "minimal": "low",
@@ -75,13 +78,13 @@ LMX_MODELS="$HOME/Library/Application Support/LocalMaxxer/models" ./engine/targe
 
 Затем `pi --provider localmax --model qwen4-35b-a3b`.
 
-## Замеры M1 Pro 16 ГБ, macOS 27, контекст 131072
+## Замеры M1 Pro 16 ГБ, macOS 27, контекст 262144
 
 - GPU-путь экспертов включён для mixed-quant UD-IQ2_XXS (gate/up разных типов):
   5665 слотов кеша, 8.67 ГБ VRAM;
 - загрузка модели ~20 с, прогрев экспертов 5–20 с;
-- префилл ~68–73 tok/s: промпт 6.4k токенов читается ~90 с (до патча было ~33
-  tok/s и ~200 с);
-- декодирование ~27–35 tok/s;
+- префилл ~70 tok/s на промпте 6.4k токенов;
+- декодирование ~33-35 tok/s;
+- needle: q8 на 107K - HIT за 1535 с, q4 на 191K - HIT за 3373 с;
 - префикс-кеш: запрос с тем же началом - TTFT 1–4 с;
 - второй запрос ждёт, пока завершится первый.

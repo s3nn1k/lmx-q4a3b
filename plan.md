@@ -51,7 +51,7 @@
 Статус: смержен
 
 ## Выкатка
-1. Запустить `lmx-engine api --model qwen4-35b-a3b --variant ud_iq2_xxs --context 131072 --port 8090` -> `GET /v1/models` отвечает, pi видит модель -> сессия в pi
+1. Запустить `lmx-engine api --model qwen4-35b-a3b --variant ud_iq2_xxs --context 262144 --port 8090` -> `GET /v1/models` отвечает, pi видит модель -> сессия в pi
 Откат: остановить процесс, убрать провайдера из `~/.pi/agent/models.json`
 
 ## Бэклог
@@ -59,7 +59,7 @@
 - провайдер и проект: имя `localmax` (сокращение от LocalMaxxer) - сделано в `models.json` и README
 - декод: собрать 8 экспертов слоя в один вызов moe_gu вместо moe1_* по эксперту; профильные счётчики t_gpu/t_experts/t_host под LMX_STATS
 - префилл: кеш base (варианты B/C: канонический разрез system на stable/volatile в api/openai.rs + general prime, сохранять start-*.bin на диск); батч-ядро декода ускорит и префилл
-- контекст шире 128K: KV в 4 бита (сейчас q8) или отдельная политика KV; 256K на 16 ГБ грузится (5567 слотов, decode 30.7), но память 14% и первый префилл 40 с из-за нехватки RAM
+- контекст: KV q4 и контекст 262144 сделаны дефолтом (LMX_KV_Q8=1 возвращает q8); needle q4@191K HIT
 - память: разобрать, почему при 16 ГБ доступно только 8.67/12.71 ГБ под VRAM (margin + mtp_extra + wired); больше слотов не всегда быстрее (margin=300 → 8037 слотов, decode 28.1)
 - инструменты: нормализация имён (tools.bash -> codemode(code) для extensions-профиля); прокидывать temperature/top_p/tool_choice из запроса; tool_call_id в истории
 - качество: канонизация system для локальной модели (убрать конфликтующие доки <codemode> в полном профиле)
