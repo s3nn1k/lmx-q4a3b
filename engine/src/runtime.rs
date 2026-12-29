@@ -713,6 +713,7 @@ pub struct GenParams {
     pub fold: bool,
     pub plain: bool,
     pub tools: bool,
+    pub tool_schema: Option<String>,
     pub name: bool,
     pub real: bool,
     pub form: Option<Arc<crate::form::Form>>,
@@ -721,9 +722,9 @@ pub struct GenParams {
 impl GenParams {
     pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
         if effort == Effort::Off {
-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
+            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, tool_schema: None, name: false, real: false, form: None }
         } else {
-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
+            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, tool_schema: None, name: false, real: false, form: None }
         }
     }
 }
@@ -2139,6 +2140,18 @@ fn parts(tok: &tokenizer::Tokenizer, messages: &[ChatMessage], tools: Option<&st
     Json::obj().set("system", system).set("tools", tools.map(size).unwrap_or(0)).set("calls", calls).set("chat", chat)
 }
 
+fn calls_json(calls: &[tokenizer::ToolCall]) -> Json {
+    Json::Arr(
+        calls
+            .iter()
+            .map(|call| {
+                let args = call.args.iter().map(|(key, value)| Json::Arr(vec![Json::from(key.as_str()), Json::from(value.as_str())])).collect();
+                Json::obj().set("name", call.name.as_str()).set("args", Json::Arr(args))
+            })
+            .collect(),
+    )
+}
+
 fn done_json(t: &Turn, total_n: usize, secs: f64, ttft: f64) -> Json {
     Json::obj()
         .set("tokens", total_n)
@@ -2264,7 +2277,8 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     if engine.deep.is_none() {
         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     }
-    let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
+    let tools = params.tool_schema.as_deref().filter(|_| tokenizer::supports_tools(&engine.tok));
+    let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, tools) {
         Ok(ids) => ids,
         Err(e) => {
             ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
@@ -2282,7 +2296,7 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     }
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
-            ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n))));
+            ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("calls", calls_json(&t.calls)).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, tools, t.n))));
             if params.name && engine.deep.is_some() {
                 messages.push(ChatMessage::new("assistant", t.text.trim()));
                 name_chat(&engine, &id, &messages, params.effort, None, 0, idle_stop());
@@ -3006,7 +3020,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     stats.push("files_changed", files.len());
     stats.push("lines_added", added);
     stats.push("lines_removed", removed);
-    ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled || cancel.load(Ordering::Relaxed)).set("stats", stats));
+    ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled || cancel.load(Ordering::Relaxed)).set("calls", calls_json(&t.calls)).set("stats", stats));
     if let Some(m) = whole {
         name_chat(&engine, &id, &m, params.effort, Some(&tools_json), 0, idle_stop());
     }
@@ -3493,21 +3507,8 @@ pub fn parse_messages(msg: &Json) -> Vec<ChatMessage> {
                 }
                 let mut cm = ChatMessage::new(role, m.str_of("content").unwrap_or(""));
                 cm.reasoning = m.str_of("reasoning").unwrap_or("").to_string();
-                if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_arr()) {
-                    for c in calls {
-                        let Some(name) = c.str_of("name") else { continue };
-                        let mut args = Vec::new();
-                        if let Some(Json::Obj(kv)) = c.get("args") {
-                            for (k, v) in kv {
-                                let s = match v {
-                                    Json::Str(s) => s.clone(),
-                                    other => other.to_string(),
-                                };
-                                args.push((k.clone(), s));
-                            }
-                        }
-                        cm.tool_calls.push(tokenizer::ToolCall { name: name.to_string(), args });
-                    }
+                if let Some(calls) = m.get("tool_calls") {
+                    json_calls(calls, &mut cm.tool_calls);
                 }
                 Some(cm)
             })

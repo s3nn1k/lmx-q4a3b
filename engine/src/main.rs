@@ -555,6 +555,7 @@ fn handle(msg: Json, state: &Shared) {
             params.summary = msg.bool_of("summary").unwrap_or(false);
             params.fold = msg.bool_of("fold").unwrap_or(false);
             params.plain = msg.bool_of("plain").unwrap_or(false);
+            params.tool_schema = msg.str_of("tools").filter(|s| !s.is_empty()).map(str::to_string);
             params.name = msg.bool_of("name").unwrap_or(false);
             params.real = !turbo_of(&msg);
             let agent = msg.get("agent").map(|a| {

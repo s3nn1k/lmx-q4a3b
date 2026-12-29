@@ -245,8 +245,7 @@ fn chat(stream: TcpStream, server: &Server, body: &[u8]) -> Result<(), String> {
                     return Err(e);
                 }
                 if let Some(writer) = writer.as_mut() {
-                    let final_chunk = state.final_chunk(openai::finish_reason(&event), &openai::usage_of(&event));
-                    let payload = format!("{}{}", openai::sse_data(&final_chunk), openai::SSE_DONE);
+                    let payload = openai::closing_sse(&state, &event);
                     if let Err(e) = writer.write_chunk(payload.as_bytes()).and_then(|_| writer.finish()) {
                         drain_generation(&events_rx, &generation_id);
                         return Err(format!("write failed: {e}"));

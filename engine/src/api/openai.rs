@@ -1,6 +1,6 @@
 use crate::json::Json;
 use crate::runtime::{self, GenParams};
-use crate::tokenizer::{ChatMessage, Effort};
+use crate::tokenizer::{ChatMessage, Effort, ToolCall};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SSE_DONE: &str = "data: [DONE]\n\n";
@@ -9,6 +9,7 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub max_tokens: usize,
     pub effort: Effort,
+    pub tools: Option<String>,
 }
 
 pub fn parse_chat(body: &Json) -> Result<ChatRequest, String> {
@@ -21,9 +22,43 @@ pub fn parse_chat(body: &Json) -> Result<ChatRequest, String> {
         return Err("messages must use roles user, assistant, system or tool".into());
     }
     let messages = runtime::parse_messages(body);
+    let tools = engine_tools(body.get("tools"))?;
     let max_tokens = body.num_of("max_tokens").or_else(|| body.num_of("max_completion_tokens")).map(|value| value.max(1.0) as usize).unwrap_or(usize::MAX);
     let effort = effort_of(body.str_of("reasoning_effort"))?;
-    Ok(ChatRequest { messages, max_tokens, effort })
+    Ok(ChatRequest { messages, max_tokens, effort, tools })
+}
+
+fn engine_tools(tools: Option<&Json>) -> Result<Option<String>, String> {
+    let Some(value) = tools else { return Ok(None) };
+    if matches!(value, Json::Null) {
+        return Ok(None);
+    }
+    let items = value.as_arr().ok_or("tools must be an array")?;
+    let mut lines = String::new();
+    for (index, item) in items.iter().enumerate() {
+        let kind = item.str_of("type").ok_or_else(|| format!("tools[{index}].type is required"))?;
+        if kind != "function" {
+            return Err(format!("tools[{index}].type must be function"));
+        }
+        let function = item.get("function").filter(|value| matches!(value, Json::Obj(_))).ok_or_else(|| format!("tools[{index}].function is required"))?;
+        let name = function.str_of("name").filter(|name| !name.is_empty()).ok_or_else(|| format!("tools[{index}].function.name is required"))?;
+        let description = match function.get("description") {
+            None | Some(Json::Null) => "",
+            Some(Json::Str(text)) => text.as_str(),
+            _ => return Err(format!("tools[{index}].function.description must be a string")),
+        };
+        let parameters = match function.get("parameters") {
+            None | Some(Json::Null) => Json::obj().set("type", "object").set("properties", Json::obj()),
+            Some(value @ Json::Obj(_)) => value.clone(),
+            _ => return Err(format!("tools[{index}].function.parameters must be an object")),
+        };
+        let schema = Json::obj()
+            .set("type", "function")
+            .set("function", Json::obj().set("name", name).set("description", description).set("parameters", parameters));
+        lines.push_str(&schema.to_string());
+        lines.push('\n');
+    }
+    Ok((!lines.is_empty()).then_some(lines))
 }
 
 fn effort_of(value: Option<&str>) -> Result<Effort, String> {
@@ -41,6 +76,7 @@ fn effort_of(value: Option<&str>) -> Result<Effort, String> {
 pub fn gen_params(request: &ChatRequest, turbo: bool) -> GenParams {
     let mut params = GenParams::for_effort(request.effort, request.max_tokens);
     params.real = !turbo;
+    params.tool_schema = request.tools.clone();
     params
 }
 
@@ -104,6 +140,21 @@ impl StreamState {
         Some(self.chunk(Json::obj().set(key, delta), Json::Null))
     }
 
+    pub fn tool_call_chunks(&self, calls: &[ToolCall]) -> Vec<Json> {
+        calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let entry = Json::obj()
+                    .set("index", index)
+                    .set("id", format!("call_{index}"))
+                    .set("type", "function")
+                    .set("function", Json::obj().set("name", call.name.as_str()).set("arguments", arguments_text(call)));
+                self.chunk(Json::obj().set("tool_calls", Json::Arr(vec![entry])), Json::Null)
+            })
+            .collect()
+    }
+
     pub fn final_chunk(&self, finish_reason: &str, usage: &Json) -> Json {
         self.chunk(Json::obj(), finish_reason).set("usage", usage.clone())
     }
@@ -118,9 +169,62 @@ impl StreamState {
     }
 }
 
+fn arg_value(raw: &str) -> Json {
+    match crate::json::parse(raw) {
+        Ok(Json::Null) | Err(_) => Json::Str(raw.to_string()),
+        Ok(value) => value,
+    }
+}
+
+fn arguments_text(call: &ToolCall) -> String {
+    let mut object = Json::obj();
+    for (key, value) in &call.args {
+        object.push(key, arg_value(value));
+    }
+    object.to_string()
+}
+
+pub fn calls_from_done(done: &Json) -> Vec<ToolCall> {
+    let Some(items) = done.get("calls").and_then(Json::as_arr) else { return Vec::new() };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.str_of("name")?.to_string();
+            let args = item
+                .get("args")
+                .and_then(Json::as_arr)
+                .map(|pairs| {
+                    pairs
+                        .iter()
+                        .filter_map(|pair| {
+                            let parts = pair.as_arr()?;
+                            Some((parts.first()?.as_str()?.to_string(), parts.get(1)?.as_str()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ToolCall { name, args })
+        })
+        .collect()
+}
+
 pub fn finish_reason(done: &Json) -> &'static str {
+    let calls = done.get("calls").and_then(Json::as_arr).map(|calls| !calls.is_empty()).unwrap_or(false);
+    if calls {
+        return "tool_calls";
+    }
     let context_full = done.get("stats").and_then(|stats| stats.bool_of("context_full")).unwrap_or(false);
     if context_full { "length" } else { "stop" }
+}
+
+pub fn closing_sse(state: &StreamState, done: &Json) -> String {
+    let mut payload = String::new();
+    for chunk in state.tool_call_chunks(&calls_from_done(done)) {
+        payload.push_str(&sse_data(&chunk));
+    }
+    payload.push_str(&sse_data(&state.final_chunk(finish_reason(done), &usage_of(done))));
+    payload.push_str(SSE_DONE);
+    payload
 }
 
 pub fn usage_of(done: &Json) -> Json {
@@ -342,8 +446,98 @@ mod tests {
         let params = gen_params(&parsed, true);
         assert_eq!(params.effort, Effort::High);
         assert_eq!(params.max_tokens, 32);
+        assert_eq!(params.tool_schema, None);
         assert!(!params.real);
         let tuned = gen_params(&parsed, false);
         assert!(tuned.real);
+    }
+
+    #[test]
+    fn converts_openai_tools_into_engine_schema() {
+        let parsed = request(
+            r#"{"stream":true,"messages":[{"role":"user","content":"weather?"}],"tool_choice":"auto","tools":[{"type":"function","function":{"name":"get_weather","description":"Weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},{"type":"function","function":{"name":"get_time"}}]}"#,
+        )
+        .unwrap();
+        let schema = parsed.tools.as_deref().unwrap();
+        assert_eq!(
+            schema,
+            "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}\n"
+        );
+        assert_eq!(gen_params(&parsed, true).tool_schema.as_deref(), Some(schema));
+        let absent = request(r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert_eq!(absent.tools, None);
+        let empty = request(r#"{"stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[]}"#).unwrap();
+        assert_eq!(empty.tools, None);
+    }
+
+    #[test]
+    fn rejects_malformed_tools() {
+        let with_tools = |tools: &str| {
+            let raw = format!(r#"{{"stream":true,"messages":[{{"role":"user","content":"hi"}}],"tools":{tools}}}"#);
+            request(&raw).err()
+        };
+        assert_eq!(with_tools(r#"{"name":"x"}"#).as_deref(), Some("tools must be an array"));
+        assert_eq!(with_tools(r#"[{"type":"computer","function":{"name":"x"}}]"#).as_deref(), Some("tools[0].type must be function"));
+        assert_eq!(with_tools(r#"[{"type":"function"}]"#).as_deref(), Some("tools[0].function is required"));
+        assert_eq!(with_tools(r#"[{"type":"function","function":{"description":"no name"}}]"#).as_deref(), Some("tools[0].function.name is required"));
+        assert_eq!(with_tools(r#"[{"type":"function","function":{"name":"x","description":1}}]"#).as_deref(), Some("tools[0].function.description must be a string"));
+        assert_eq!(with_tools(r#"[{"type":"function","function":{"name":"x","parameters":[]}}]"#).as_deref(), Some("tools[0].function.parameters must be an object"));
+    }
+
+    #[test]
+    fn maps_openai_tool_history_to_engine_messages() {
+        let parsed = request(
+            r#"{"stream":true,"messages":[{"role":"user","content":"Weather in Paris?"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\",\"days\":2}"}},{"id":"call_1","type":"function","function":{"arguments":"{\"city\":\"Rome\"}"}}]},{"role":"tool","tool_call_id":"call_0","content":"sunny, 21 C"},{"role":"assistant","content":"","tool_calls":[{"name":"get_time","args":{"zone":"Europe/Paris"}}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.messages.len(), 4);
+        assert_eq!(parsed.messages[1].role, "assistant");
+        assert_eq!(parsed.messages[1].content, "");
+        assert_eq!(parsed.messages[1].tool_calls.len(), 1);
+        assert_eq!(parsed.messages[1].tool_calls[0].name, "get_weather");
+        assert_eq!(parsed.messages[1].tool_calls[0].args, vec![("city".to_string(), "Paris".to_string()), ("days".to_string(), "2".to_string())]);
+        assert_eq!(parsed.messages[2].role, "tool");
+        assert_eq!(parsed.messages[2].content, "sunny, 21 C");
+        assert_eq!(parsed.messages[3].tool_calls.len(), 1);
+        assert_eq!(parsed.messages[3].tool_calls[0].name, "get_time");
+        assert_eq!(parsed.messages[3].tool_calls[0].args, vec![("zone".to_string(), "Europe/Paris".to_string())]);
+    }
+
+    #[test]
+    fn builds_tool_call_sse_chunks_and_finish_reason() {
+        let done = json::parse(
+            r#"{"type":"done","cancelled":false,"calls":[{"name":"get_weather","args":[["city","Paris"],["days","2"],["metric","true"]]},{"name":"get_time","args":[["zone","Europe/Paris"]]}],"stats":{"tokens":9,"prompt_tokens":30,"context_full":false}}"#,
+        )
+        .unwrap();
+        let calls = calls_from_done(&done);
+        assert_eq!(calls.len(), 2);
+        let state = StreamState::new("chatcmpl-1".into(), "m".into(), 1700000000);
+        let chunks = state.tool_call_chunks(&calls);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            chunks[0].to_string(),
+            r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\",\"days\":2,\"metric\":true}"}}]},"finish_reason":null}]}"#
+        );
+        assert_eq!(
+            chunks[1].to_string(),
+            r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{\"zone\":\"Europe/Paris\"}"}}]},"finish_reason":null}]}"#
+        );
+        assert_eq!(finish_reason(&done), "tool_calls");
+        let expected = format!(
+            "{}{}{}{}",
+            sse_data(&chunks[0]),
+            sse_data(&chunks[1]),
+            sse_data(&state.final_chunk("tool_calls", &usage_of(&done))),
+            SSE_DONE
+        );
+        assert_eq!(closing_sse(&state, &done), expected);
+        let plain = json::parse(r#"{"type":"done","calls":[],"stats":{"tokens":4,"prompt_tokens":10,"context_full":false}}"#).unwrap();
+        assert!(calls_from_done(&plain).is_empty());
+        assert_eq!(finish_reason(&plain), "stop");
+        assert_eq!(closing_sse(&state, &plain), format!("{}{}", sse_data(&state.final_chunk("stop", &usage_of(&plain))), SSE_DONE));
+        let full = json::parse(r#"{"type":"done","calls":[],"stats":{"context_full":true}}"#).unwrap();
+        assert_eq!(finish_reason(&full), "length");
+        let full_with_call = json::parse(r#"{"type":"done","calls":[{"name":"get_time","args":[]}],"stats":{"context_full":true}}"#).unwrap();
+        assert_eq!(finish_reason(&full_with_call), "tool_calls");
     }
 }
