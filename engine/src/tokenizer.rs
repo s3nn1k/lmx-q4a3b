@@ -725,10 +725,6 @@ impl ChatMessage {
     }
 }
 
-pub fn chat_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort) -> Result<Vec<u32>, String> {
-    chat_prompt_with(tok, messages, effort, None)
-}
-
 pub fn chat_prompt_with(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>) -> Result<Vec<u32>, String> {
     chat_prompt_full(tok, messages, effort, tools, true)
 }
@@ -976,19 +972,6 @@ fn lfm_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: 
         ids.extend(&shut);
     }
     Ok(ids)
-}
-
-pub fn close_think(tok: &Tokenizer, ids: &mut Vec<u32>) {
-    let (Some(open), Some(shut)) = (tok.special("<think>"), tok.special("</think>")) else { return };
-    match ids.iter().rposition(|t| *t == open) {
-        Some(i) if i + 1 == ids.len() => ids.push(shut),
-        Some(i) if i + 2 == ids.len() && ids[i + 1] != shut => {
-            ids.extend(tok.encode("\n"));
-            ids.push(shut);
-            ids.extend(tok.encode("\n\n"));
-        }
-        _ => {}
-    }
 }
 
 pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {

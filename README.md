@@ -24,6 +24,9 @@ LMX_GLSLANG=/opt/homebrew/bin/glslang MACOSX_DEPLOYMENT_TARGET=13.0 cargo build 
   `...-00002-of-00002.gguf` - веса Qwen 4 35B-A3B, квант UD-IQ2_XXS;
 - `turbo/config.json` и `turbo/model.safetensors` - драфтер DFlash2, 790 МБ.
 
+Без `--variant` движок ищет веса сначала в самом каталоге модели, затем в его
+подкаталогах по алфавиту.
+
 ## Запуск
 
 ```sh

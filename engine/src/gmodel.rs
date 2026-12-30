@@ -186,18 +186,14 @@ pub struct GpuModel {
     ck: HashMap<u64, (B, vk::Buffer, u64)>,
     ck_t: u32,
     ck_n: u32,
-    want_argmax: bool,
     want_all: bool,
     pub lam: f32,
     pub prot: usize,
-    pub draft_vocab: usize,
     pub drafter: Option<crate::turbo::Drafter>,
     pub tap_mode: u32,
     tap_row: usize,
     pub tap_layers: Vec<usize>,
     tap_buf: Option<B>,
-    tap_rb: Option<(u64, vk::Buffer, *mut u8)>,
-    pub head_all: bool,
     pub writing: bool,
     pub careful: bool,
     pub prots: u32,
@@ -432,7 +428,6 @@ impl GpuModel {
             ("routed", dm.h),
             ("bh", dm.nu * dm.ff),
             ("yexp", dm.nu * dm.h),
-            ("amax", NB),
             ("mq", dm.h / 4),
             ("md", dm.h / 32),
             ("ms", dm.h / 32),
@@ -771,18 +766,14 @@ impl GpuModel {
             ck: HashMap::new(),
             ck_t: u32::MAX,
             ck_n: 1,
-            want_argmax: false,
             want_all: false,
             lam: std::env::var("LMX_CBIAS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.2),
             prot: std::env::var("LMX_CPROT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5),
-            draft_vocab: std::env::var("LMX_DRAFTV").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(65536),
             drafter: None,
             tap_mode: match std::env::var("LMX_TAP").as_deref() { Ok("mean") => 1, Ok("s0") => 2, Ok("s1") => 3, Ok("s2") => 4, Ok("s3") => 5, _ => if cpu.cfg.hc <= 1 { 1 } else { 0 } },
             tap_row: 0,
             tap_layers: Vec::new(),
             tap_buf: None,
-            tap_rb: None,
-            head_all: false,
             writing: false,
             careful: false,
             prots: 0,
@@ -901,74 +892,6 @@ impl GpuModel {
 
     pub fn prots_all(&self, prot: usize) -> u32 {
         (0..ZT).map(|t| (prot.min(15) as u32) << (4 * t)).sum()
-    }
-
-    fn pieces(&self, pos: usize) -> Vec<(vk::Buffer, u64, u64)> {
-        let mut v: Vec<(vk::Buffer, u64, u64)> = self.state_bytes.iter().map(|&(b, n)| (b, 0, n)).collect();
-        for &s in self.kv_slot.iter().take(pos.div_ceil(self.kv_pt)).flatten() {
-            v.push((self.slots[s].1, self.slots[s].2, self.kv_page_bytes));
-        }
-        if let Some((_, ihd)) = self.idx {
-            for b in self.kblk.iter().flatten() {
-                v.push((b.b, 0, ((pos / 4 + 1) * ihd * 2) as u64));
-            }
-        }
-        if let Some(d) = &self.drafter {
-            let n = (pos.min(crate::turbo::RING) * d.cfg.nkv * d.cfg.hd * 4) as u64;
-            v.extend(d.ring_b.iter().map(|&b| (b, 0, n)));
-        }
-        v
-    }
-
-    pub fn shape(&self, pos: usize) -> Vec<u64> {
-        let mut v = vec![self.kv_pt as u64, self.kv_row as u64, self.kvq as u64, self.drafter.is_some() as u64, self.tap_mode as u64, pos as u64];
-        v.extend(self.state_bytes.iter().map(|s| s.1));
-        v
-    }
-
-    pub fn pack(&mut self, sess: &GSession) -> Result<Vec<u8>, String> {
-        if self.cpu.cfg.mla.is_some() {
-            return Err("this model keeps no saved start".into());
-        }
-        let cap = (NB * (self.dm.h + self.dm.ne) * 4) as u64;
-        let mut out: Vec<u8> = [sess.pos as u32, sess.h1, sess.h2].iter().flat_map(|v| v.to_le_bytes()).collect();
-        for (b, off, n) in self.pieces(sess.pos) {
-            let mut at = 0;
-            while at < n {
-                let m = (n - at).min(cap);
-                self.g.barrier();
-                self.g.copy(b, off + at, self.hout.1, 0, m);
-                self.g.submit_wait()?;
-                out.extend_from_slice(unsafe { std::slice::from_raw_parts(self.hout.2, m as usize) });
-                at += m;
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn unpack(&mut self, data: &[u8]) -> Result<GSession, String> {
-        if data.len() < 12 {
-            return Err("the saved start is too short".into());
-        }
-        let w = |i: usize| u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
-        let mut s = self.session()?;
-        let pos = w(0) as usize;
-        self.ensure_kv(pos)?;
-        let list = self.pieces(pos);
-        if list.iter().map(|p| p.2 as usize).sum::<usize>() + 12 != data.len() {
-            return Err("the saved start has another size".into());
-        }
-        let mut at = 12;
-        for (b, off, n) in list {
-            self.g.upload(b, off, &data[at..at + n as usize])?;
-            at += n as usize;
-        }
-        self.g.barrier();
-        self.g.submit_wait()?;
-        s.pos = pos;
-        s.h1 = w(1);
-        s.h2 = w(2);
-        Ok(s)
     }
 
     pub fn prefill_chunk(&self) -> usize {
@@ -1597,160 +1520,27 @@ impl GpuModel {
         self.g.barrier();
     }
 
-    pub fn mtp_fill(&mut self, src_tok: Option<usize>, tok: u32, pos: usize) -> Result<(), String> {
-        self.mtp_step(src_tok, tok, pos, false).map(|_| ())
-    }
-
-    pub fn mtp_draft(&mut self, src_tok: Option<usize>, tok: u32, pos: usize) -> Result<Vec<f32>, String> {
-        self.mtp_step(src_tok, tok, pos, true)
-    }
-
-    fn mtp_step(&mut self, src_tok: Option<usize>, tok: u32, pos: usize, want: bool) -> Result<Vec<f32>, String> {
-        self.ensure_kv(pos + 1)?;
-        let cpu = Arc::clone(&self.cpu);
-        let c = &cpu.cfg;
-        let dm = self.dm;
-        let ho = self.ho;
-        let ml = c.n_layer;
-        let emb = cpu.embed(tok);
-        self.put_host(ho.emb, &emb);
-        let half = dm.rd / 2;
-        let mut rope = vec![0f32; dm.rd];
-        for i in 0..half {
-            let freq = c.rope_freqs[i];
-            let (sn, cs) = (pos as f64 * freq).sin_cos();
-            rope[i] = cs as f32 * c.rope_scale;
-            rope[half + i] = sn as f32 * c.rope_scale;
-        }
-        self.put_host(ho.rope, &rope);
-        let bdone = pos % 4 == 3;
-        if bdone {
-            let mut br = vec![0f32; dm.rd];
-            for i in 0..half {
-                let freq = c.rope_freqs[i];
-                let (sn, cs) = ((4 * (pos / 4)) as f64 * freq).sin_cos();
-                br[i] = cs as f32;
-                br[half + i] = sn as f32;
-            }
-            self.put_host(ho.brope, &br);
-        }
-        let hb = self.hin.1;
-        let (eraw, en, hn, cat, xm, x, rp) = (self.s("eraw"), self.s("en"), self.s("hn"), self.s("cat"), self.s("xm"), self.s("x"), self.s("rope"));
-        let src_addr = match src_tok {
-            Some(t) => x.at(t * dm.r),
-            None => xm.a,
-        };
-        self.g.copy(hb, (ho.emb * 4) as u64, eraw.b, 0, (dm.h * 4) as u64);
-        self.g.copy(hb, (ho.rope * 4) as u64, rp.b, 0, (dm.rd * 4) as u64);
-        if bdone {
-            let brd = self.s("brope_dev");
-            self.g.copy(hb, (ho.brope * 4) as u64, brd.b, 0, (dm.rd * 4) as u64);
-        }
-        self.g.barrier();
-        self.rms(eraw.a, &format!("blk.{ml}.nextn.enorm.weight"), en.a, dm.h, dm.h);
-        self.rms(src_addr, &format!("blk.{ml}.nextn.hnorm.weight"), hn.a, dm.r, dm.h);
-        let h_first = std::env::var("LMX_MTP_HFIRST").is_ok();
-        let hb4 = (dm.h * 4) as u64;
-        for s in 0..dm.s {
-            let base = (s * 2 * dm.h * 4) as u64;
-            let (eo, ho2) = if h_first { (base + hb4, base) } else { (base, base + hb4) };
-            self.g.copy(en.b, 0, cat.b, eo, hb4);
-            self.g.copy(hn.b, (s * dm.h * 4) as u64, cat.b, ho2, hb4);
-        }
-        self.g.barrier();
-        self.mm(&format!("blk.{ml}.nextn.eh_proj.weight"), cat.a, xm.a, dm.s, 2 * dm.h, true);
-        let (a_att, a_ffn) = (self.s("a_att"), self.s("a_ffn"));
-        let al = self.hc(&format!("blk.{ml}.hc_attn"), a_att, xm.a, 1);
-        self.attention(ml, pos, 1);
-        if !want {
-            self.g.submit_wait()?;
-            return Ok(Vec::new());
-        }
-        self.write_back_to(xm.a, a_att, al, 1);
-        let al = self.hc(&format!("blk.{ml}.hc_ffn"), a_ffn, xm.a, 1);
-        let (m, lg, gsh, ush, hm, sg, sh, rt, y) = (self.s("m"), self.s("logits"), self.s("gsh"), self.s("ush"), self.s("hmid"), self.s("sg"), self.s("sh"), self.s("routed"), self.s("y"));
-        self.mm(&format!("blk.{ml}.ffn_gate_inp.weight"), m.a, lg.a, 1, 0, false);
-        self.mm(&format!("blk.{ml}.ffn_gate_inp_shexp.weight"), m.a, sg.a, 1, 0, false);
-        self.mm(&format!("blk.{ml}.ffn_gate_shexp.weight"), m.a, gsh.a, 1, 0, false);
-        self.mm(&format!("blk.{ml}.ffn_up_shexp.weight"), m.a, ush.a, 1, 0, true);
-        self.ew(gsh.a, ush.a, ush.a, hm.a, dm.ff, 3, 1, 1.0);
-        self.mm(&format!("blk.{ml}.ffn_down_shexp.weight"), hm.a, sh.a, 1, 0, true);
-        let hout_b = self.hout.1;
-        self.g.copy(m.b, 0, hout_b, 0, (dm.h * 4) as u64);
-        self.g.copy(lg.b, 0, hout_b, (NB * dm.h * 4) as u64, (dm.ne * 4) as u64);
-        self.g.submit_wait()?;
-        let (mv, lv) = unsafe {
-            let p = self.hout.2 as *const f32;
-            (std::slice::from_raw_parts(p, dm.h).to_vec(), std::slice::from_raw_parts(p.add(NB * dm.h), dm.ne).to_vec())
-        };
-        let (idx, wts) = cpu.route(ml, &lv);
-        let routed = cpu.experts_weighted(ml, &mv, &idx, &wts);
-        self.put_host(ho.routed, &routed);
-        self.g.copy(hb, (ho.routed * 4) as u64, rt.b, 0, (dm.h * 4) as u64);
-        self.g.barrier();
-        self.ew(rt.a, sg.a, sh.a, y.a, dm.h, 8, dm.h, 1.0);
-        self.write_back_to(xm.a, a_ffn, al, 1);
-        let (nb, a2, u, out) = (self.s("n"), self.s("a2"), self.s("u"), self.s("out"));
-        self.rms(xm.a, &format!("blk.{ml}.nextn.hc_head_norm.weight"), nb.a, dm.r, dm.h);
-        let dn = format!("blk.{ml}.nextn.hc_head_down.weight");
-        let al = self.w[&dn].rows;
-        self.mm(&dn, nb.a, a_att.a, 1, 0, true);
-        self.ew(a_att.a, a_att.a, a_att.a, a2.a, al, 0, 1, 1.0 / dm.s as f32);
-        self.mm(&format!("blk.{ml}.nextn.hc_head_up.weight"), a2.a, u.a, 1, 0, true);
-        let p = Push::new().addr(u.a).addr(nb.a).addr(m.a).u32(dm.h as u32).u32(dm.s as u32).u32(1);
-        self.g.dispatch("hc_combine", &p, groups(dm.h, 256));
-        self.g.barrier();
-        let dv = self.draft_vocab.min(c.vocab);
-        let head = &self.w["output.weight"];
-        gpu::mv(&mut self.g, head, m.a, out.a, 0, dv, false, 1.0);
-        self.g.barrier();
-        let off = (NB * (dm.h + dm.ne) * 4) as u64;
-        self.g.copy(out.b, 0, hout_b, off, (dv * 4) as u64);
-        self.g.submit_wait()?;
-        Ok(unsafe { std::slice::from_raw_parts((self.hout.2 as *const f32).add(NB * (dm.h + dm.ne)), dv).to_vec() })
-    }
-
-
-    pub fn rollback_to_first(&mut self, sess: &mut GSession, before: &GSession, first: u32) -> Result<(), String> {
-        self.g.barrier();
-        let list: Vec<(vk::Buffer, vk::Buffer, u64)> = self.ck.values().map(|(ck, dst, size)| (ck.b, *dst, *size)).collect();
-        for (src, dst, size) in list {
-            self.g.copy(src, 0, dst, 0, size);
-        }
-        self.g.submit_wait()?;
-        sess.pos = before.pos + 1;
-        sess.h2 = before.h1;
-        sess.h1 = first;
-        Ok(())
-    }
-
     fn ck_stride(&self, state: u64) -> u32 {
         self.ck.get(&state).map(|c| (c.2 / 4) as u32).unwrap_or(0)
     }
 
-    pub fn forward_verify_argmax(&mut self, sess: &mut GSession, toks: &[u32]) -> Result<Vec<u32>, String> {
-        Ok(self.forward_verify(sess, toks, true)?.iter().map(|v| *v as u32).collect())
-    }
-
-    pub fn forward_verify(&mut self, sess: &mut GSession, toks: &[u32], argmax: bool) -> Result<Vec<f32>, String> {
+    pub fn forward_verify(&mut self, sess: &mut GSession, toks: &[u32]) -> Result<Vec<f32>, String> {
         if toks.len() > 1 + DF_CK as usize {
             return Err("too many tokens to verify".into());
         }
         self.ck_t = 0;
         self.ck_n = (toks.len() - 1).max(1) as u32;
         self.want_all = true;
-        self.want_argmax = argmax;
         let r = self.forward_batch(sess, toks, true);
         self.ck_t = u32::MAX;
         self.ck_n = 1;
         self.want_all = false;
-        self.want_argmax = false;
         r?.ok_or_else(|| "no logits".to_string())
     }
 
     pub fn verify(&mut self, sess: &mut GSession, toks: &[u32]) -> Result<Rows, String> {
         self.view = self.cpu.cfg.softcap <= 0.0;
-        let r = self.forward_verify(sess, toks, false);
+        let r = self.forward_verify(sess, toks);
         self.view = false;
         Ok(Rows { own: r?, vocab: self.cpu.cfg.vocab, at: unsafe { (self.hout.2 as *const f32).add(NB * (self.dm.h + self.dm.ne)) } })
     }
@@ -2260,25 +2050,6 @@ impl GpuModel {
     pub fn usage(&self) -> (usize, usize, Vec<f32>) {
         let v = if self.life.iter().any(|x| *x > 0.0) { &self.life } else { &self.counts };
         (self.cpu.cfg.n_layer, self.dm.ne, v.clone())
-    }
-
-    pub fn settle_begin(&mut self) -> bool {
-        let (a, b): (f32, f32) = (self.life.iter().sum(), self.counts.iter().sum());
-        if a <= 0.0 || !self.exp_ok || self.slots.is_empty() {
-            return false;
-        }
-        let mass = (200 * self.dm.nu * self.cpu.cfg.n_layer) as f32;
-        let (wa, wb) = if b > 0.0 { (0.75 * mass / a, 0.25 * mass / b) } else { (mass / a, 0.0) };
-        for (c, l) in self.counts.iter_mut().zip(&self.life) {
-            *c = wa * l + wb * *c;
-        }
-        true
-    }
-
-    pub fn settle_step(&mut self, max: usize) -> Result<usize, String> {
-        let n = self.trade(max, max, 1.1, 0.25, 0.25)?;
-        self.g.flush_stage()?;
-        Ok(n)
     }
 
     pub fn set_usage(&mut self, v: &[f32]) {
@@ -2981,14 +2752,6 @@ impl GpuModel {
         if !want_logits {
             return Ok(None);
         }
-        if self.head_all {
-            let mut la = self.output_head(na)?;
-            self.swap_bank();
-            let lb = self.output_head(tb.len());
-            self.swap_bank();
-            la.extend(lb?);
-            return Ok(Some(la));
-        }
         self.swap_bank();
         let logits = self.output_head(tb.len());
         self.swap_bank();
@@ -3136,8 +2899,7 @@ impl GpuModel {
 
     fn record_head(&mut self, n: usize) -> usize {
         let dm = self.dm;
-        let vocab = self.cpu.cfg.vocab;
-        let k = if self.head_all { n } else if self.want_all { n.min(8) } else { 1 };
+        let k = if self.want_all { n.min(8) } else { 1 };
         let (x, a_att) = (self.s("x"), self.s("a_att"));
         let xo = x.at((n - k) * dm.r);
         let (nb, a2, u, m, out) = (self.s("n"), self.s("a2"), self.s("u"), self.s("m"), self.s("out"));
@@ -3155,41 +2917,14 @@ impl GpuModel {
         }
         let off = (NB * (dm.h + dm.ne) * 4) as u64;
         let hout_b = self.hout.1;
-        if self.head_all {
-            let am = self.s("amax");
-            let head = self.w["output.weight"];
-            let mut c = 0;
-            while c < k {
-                let r = (k - c).min(8);
-                gpu::mm(&mut self.g, &head, m.at(c * dm.h), out.a, r, dm.h);
-                self.g.barrier();
-                let p = Push::new().addr(out.a).addr(am.at(c)).u32(vocab as u32);
-                self.g.dispatch("dmax", &p, r as u32);
-                self.g.barrier();
-                c += r;
-            }
-            self.g.copy(am.b, 0, hout_b, off, (k * 4) as u64);
-            return k;
-        }
         self.mm("output.weight", m.a, out.a, k, 0, true);
-        if self.want_argmax {
-            let am = self.s("amax");
-            let p = Push::new().addr(out.a).addr(am.a).u32(vocab as u32);
-            self.g.dispatch("dmax", &p, k as u32);
-            self.g.barrier();
-            self.g.copy(am.b, 0, hout_b, off, (k * 4) as u64);
-        } else {
-            self.g.copy(out.b, 0, hout_b, off, (k * vocab * 4) as u64);
-        }
+        self.g.copy(out.b, 0, hout_b, off, (k * self.cpu.cfg.vocab * 4) as u64);
         k
     }
 
     fn read_logits(&self, k: usize) -> Vec<f32> {
         let dm = self.dm;
         let vocab = self.cpu.cfg.vocab;
-        if self.want_argmax {
-            return unsafe { std::slice::from_raw_parts((self.hout.2 as *const u32).add(NB * (dm.h + dm.ne)), k) }.iter().map(|v| *v as f32).collect();
-        }
         if self.view {
             return Vec::new();
         }
@@ -3223,29 +2958,6 @@ impl GpuModel {
             self.dsplit = new < old;
         }
         Ok(())
-    }
-
-    pub fn datagen_mode(&mut self, on: bool) {
-        self.head_all = on;
-        self.want_argmax = on;
-    }
-
-    pub fn enable_taps(&mut self, layers: &[usize]) -> Result<(), String> {
-        let bytes = (2 * NB * layers.len() * self.dm.h * 4) as u64;
-        let (a, b) = self.g.buffer(bytes)?;
-        self.tap_buf = Some(B { a, b });
-        self.tap_rb = Some(self.g.readback_buffer(bytes)?);
-        self.tap_layers = layers.to_vec();
-        Ok(())
-    }
-
-    pub fn read_taps(&mut self, n: usize) -> Result<Vec<f32>, String> {
-        let (tb, rb) = (self.tap_buf.ok_or("taps are off")?, self.tap_rb.ok_or("taps are off")?);
-        let len = n * self.tap_layers.len() * self.dm.h;
-        self.g.barrier();
-        self.g.copy(tb.b, 0, rb.1, 0, (len * 4) as u64);
-        self.g.submit_wait()?;
-        Ok(unsafe { std::slice::from_raw_parts(rb.2 as *const f32, len) }.to_vec())
     }
 
     fn tap(&mut self, l: usize, n: usize, after_mix: bool) {
@@ -3330,11 +3042,6 @@ impl GpuModel {
             self.rmsv(kc, kns[i], hd, kn, n * nkv * hd, hd, eps);
             self.drope(kn, vc, rk[i], rv[i], nkv, pos0, n, true, nkv * hd);
         }
-    }
-
-    pub fn draft_block(&mut self, anchor: u32, pos: usize, use_sel: bool) -> Result<Vec<u32>, String> {
-        let (cands, hpv) = self.draft_cands(anchor, pos)?;
-        Ok(self.drafter.as_ref().unwrap().walk(anchor, &cands, &hpv, use_sel))
     }
 
     pub fn draft_cands(&mut self, anchor: u32, pos: usize) -> Result<(Vec<Vec<(u32, f32)>>, Vec<f32>), String> {

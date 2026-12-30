@@ -28,15 +28,14 @@ pub fn route(method: &str, path: &str) -> Route {
 
 pub struct Server {
     model: String,
-    turbo: bool,
     engine: Arc<runtime::Engine>,
     next_id: AtomicU64,
     active: Mutex<()>,
 }
 
 impl Server {
-    pub fn new(model: String, turbo: bool, engine: Arc<runtime::Engine>) -> Server {
-        Server { model, turbo, engine, next_id: AtomicU64::new(0), active: Mutex::new(()) }
+    pub fn new(model: String, engine: Arc<runtime::Engine>) -> Server {
+        Server { model, engine, next_id: AtomicU64::new(0), active: Mutex::new(()) }
     }
 }
 
@@ -196,7 +195,7 @@ fn chat(stream: TcpStream, server: &Server, body: &[u8]) -> Result<(), String> {
     ipc::capture(events_tx.clone());
     let _capture = CaptureGuard;
     let engine = Arc::clone(&server.engine);
-    let params = openai::gen_params(&request, server.turbo);
+    let params = openai::gen_params(&request);
     let worker_id = generation_id.clone();
     let worker_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || {

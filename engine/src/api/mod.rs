@@ -7,7 +7,7 @@ use crate::json::Json;
 use crate::pool;
 use std::io::Write;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const DEFAULT_CONTEXT: usize = 262144;
 const DEFAULT_PORT: u16 = 8090;
@@ -76,18 +76,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     };
     ipc::silence();
-    pool::init(crate::compute_threads());
-    let state: crate::Shared = Arc::new(Mutex::new(crate::State::default()));
-    crate::load(&state, &config.model, config.context, config.variant.as_deref(), config.turbo)?;
-    let engine = {
-        let guard = crate::lock(&state);
-        guard.model.as_ref().map(|loaded| Arc::clone(&loaded.engine)).ok_or("the model did not load")?
-    };
+    let threads = crate::compute_threads();
+    pool::init(threads);
+    let engine = Arc::new(crate::runtime::load(&config.model, config.context, config.variant.as_deref(), config.turbo)?);
+    let weak = Arc::downgrade(&engine);
+    if !cfg!(target_os = "macos") {
+        crate::runtime::start_ram_warm(&engine);
+    }
+    crate::runtime::WARMING.store(true, std::sync::atomic::Ordering::Relaxed);
+    std::thread::spawn(move || crate::runtime::warm(weak));
     let listener = TcpListener::bind((config.host.as_str(), config.port)).map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
     let ready = Json::obj().set("event", "ready").set("host", config.host.as_str()).set("port", config.port as u64).set("model", config.model.as_str());
     println!("{ready}");
     let _ = std::io::stdout().flush();
-    server::serve(listener, server::Server::new(config.model, config.turbo, engine));
+    server::serve(listener, server::Server::new(config.model, engine));
     Ok(())
 }
 

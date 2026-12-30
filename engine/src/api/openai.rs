@@ -130,9 +130,8 @@ fn effort_of(value: Option<&str>) -> Result<Effort, String> {
     Effort::parse(normalized).ok_or_else(|| format!("unsupported reasoning_effort '{raw}'"))
 }
 
-pub fn gen_params(request: &ChatRequest, turbo: bool) -> GenParams {
+pub fn gen_params(request: &ChatRequest) -> GenParams {
     let mut params = GenParams::for_effort(request.effort, request.max_tokens);
-    params.real = !turbo;
     params.tool_schema = request.tools.clone();
     params
 }
@@ -588,13 +587,10 @@ mod tests {
     #[test]
     fn gen_params_apply_effort_and_max_tokens() {
         let parsed = request(r#"{"stream":true,"messages":[{"role":"user","content":"hi"}],"max_tokens":32,"reasoning_effort":"medium"}"#).unwrap();
-        let params = gen_params(&parsed, true);
+        let params = gen_params(&parsed);
         assert_eq!(params.effort, Effort::High);
         assert_eq!(params.max_tokens, 32);
         assert_eq!(params.tool_schema, None);
-        assert!(!params.real);
-        let tuned = gen_params(&parsed, false);
-        assert!(tuned.real);
     }
 
     #[test]
@@ -608,7 +604,7 @@ mod tests {
             schema,
             "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}\n{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}\n"
         );
-        assert_eq!(gen_params(&parsed, true).tool_schema.as_deref(), Some(schema));
+        assert_eq!(gen_params(&parsed).tool_schema.as_deref(), Some(schema));
         let absent = request(r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
         assert_eq!(absent.tools, None);
         let empty = request(r#"{"stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[]}"#).unwrap();

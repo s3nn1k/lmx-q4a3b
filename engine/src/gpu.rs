@@ -37,7 +37,6 @@ pub struct Gpu {
     staging: Option<Buf>,
     owned: Vec<Buf>,
     arena: Vec<(u64, u64, u64)>,
-    pub name: String,
     pub vram_used: u64,
     pub chunk: u64,
     recording: bool,
@@ -120,7 +119,6 @@ impl Gpu {
         let pd = *vkc.devices().get(index).ok_or("no such GPU")?;
         let inst = &vkc.instance;
         let props = unsafe { inst.get_physical_device_properties(pd) };
-        let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
         let fams = unsafe { inst.get_physical_device_queue_family_properties(pd) };
         let qfam = fams
             .iter()
@@ -189,7 +187,7 @@ impl Gpu {
         let share = vec![qfam];
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), vram_used: 0, chunk: ARENA_CHUNK, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -242,17 +240,6 @@ impl Gpu {
             ("mvs_q4k", MVS_Q4K),
             ("mvn4", MVN4),
             ("mvb_q8", MVB_Q8),
-            ("t_gemm", T_GEMM),
-            ("t_rms", T_RMS),
-            ("t_colsum", T_COLSUM),
-            ("t_attf", T_ATTF),
-            ("t_attbq", T_ATTBQ),
-            ("t_attbkv", T_ATTBKV),
-            ("t_ew", T_EW),
-            ("t_rope", T_ROPE),
-            ("t_ce", T_CE),
-            ("t_adam", T_ADAM),
-            ("t_sumsq", T_SUMSQ),
             ("mvb_bf", MVB_BF),
             ("mvb_f32", MVB_F32),
             ("mvb_q4k", MVB_Q4K),
@@ -262,11 +249,9 @@ impl Gpu {
             ("dattn", DATTN),
             ("dattn4", DATTN4),
             ("dconv", DCONV),
-            ("dmax", DMAX),
             ("attn_gqa", ATTN_GQA),
             ("moen_gu", MOEN_GU),
             ("moen_down", MOEN_DOWN),
-            ("wait1", WAIT1),
             ("wait2", WAIT2),
             ("share1", SHARE1),
             ("attn_part", ATTN_PART),
@@ -276,9 +261,6 @@ impl Gpu {
             ("moe_fin", MOE_FIN),
             ("q8rows", Q8ROWS),
         ] {
-            if cfg!(target_os = "macos") && matches!(n, "t_attf" | "t_attbq") {
-                continue;
-            }
             g.add_pipeline(n, spv)?;
         }
         if g.dot8 && g.add_pipeline("moe_q8", MOE_Q8).is_err() {
@@ -464,23 +446,6 @@ impl Gpu {
             done += n;
         }
         Ok(())
-    }
-
-    pub fn download_f32(&mut self, src: vk::Buffer, src_off: u64, n: usize) -> Result<Vec<f32>, String> {
-        self.flush_stage()?;
-        let (sbuf, sptr) = {
-            let s = self.staging.as_ref().unwrap();
-            (s.buf, s.ptr)
-        };
-        let bytes = (n * 4) as u64;
-        self.begin();
-        unsafe {
-            self.dev.cmd_copy_buffer(self.cmd, src, sbuf, &[vk::BufferCopy { src_offset: src_off, dst_offset: 0, size: bytes }]);
-        }
-        self.submit_wait()?;
-        let mut out = vec![0f32; n];
-        unsafe { std::ptr::copy_nonoverlapping(sptr as *const f32, out.as_mut_ptr(), n) };
-        Ok(out)
     }
 
     pub fn begin(&mut self) {

@@ -7,10 +7,7 @@ extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
-    fn getrusage(who: c_int, usage: *mut [c_long; 18]) -> c_int;
     fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
-    fn kill(pid: c_int, sig: c_int) -> c_int;
-    fn flock(fd: c_int, how: c_int) -> c_int;
     fn sysconf(name: c_int) -> c_long;
     fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -77,16 +74,6 @@ fn page() -> usize {
     if p > 0 { p as usize } else { 4096 }
 }
 
-pub fn wait_for_process_exit(pid: u32) -> bool {
-    if unsafe { kill(pid as c_int, 0) } != 0 {
-        return false;
-    }
-    while unsafe { kill(pid as c_int, 0) } == 0 {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    }
-    true
-}
-
 pub fn prefetch(parts: &[&[u8]]) {
     let pg = page();
     for p in parts.iter().filter(|p| !p.is_empty()) {
@@ -127,10 +114,6 @@ pub fn warm(parts: &[&[u8]]) -> u64 {
         }
     }
     sum
-}
-
-pub fn below_normal_process() {
-    unsafe { setpriority(0, 0, 10) };
 }
 
 pub struct PerfHold(Option<std::process::Child>);
@@ -183,44 +166,11 @@ pub fn background_priority() {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn background_priority() {}
 
-fn rusage() -> Option<[c_long; 18]> {
-    let mut r = [0 as c_long; 18];
-    (unsafe { getrusage(0, &mut r) } == 0).then_some(r)
-}
-
-pub fn page_faults() -> u64 {
-    rusage().map(|r| (r[8] + r[9]) as u64).unwrap_or(0)
-}
-
 #[cfg(target_os = "linux")]
 fn proc_kb(file: &str, key: &str) -> Option<u64> {
     let s = std::fs::read_to_string(file).ok()?;
     let line = s.lines().find(|l| l.starts_with(key))?;
     line[key.len()..].trim().trim_end_matches("kB").trim().parse::<u64>().ok().map(|k| k * 1024)
-}
-
-#[cfg(target_os = "linux")]
-pub fn process_memory() -> Option<(u64, u64)> {
-    let rss = proc_kb("/proc/self/status", "VmRSS:")?;
-    let anon = proc_kb("/proc/self/status", "RssAnon:").unwrap_or(rss);
-    Some((rss, anon))
-}
-
-#[cfg(target_os = "macos")]
-pub fn process_memory() -> Option<(u64, u64)> {
-    extern "C" {
-        fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
-    }
-    let mut r = [0u64; 64];
-    let ok = unsafe { proc_pid_rusage(std::process::id() as c_int, 2, r.as_mut_ptr() as *mut c_void) } == 0;
-    ok.then_some((r[8], r[9]))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn process_memory() -> Option<(u64, u64)> {
-    let r = rusage()?;
-    let peak = r[4] as u64;
-    Some((peak, peak))
 }
 
 pub struct MemStatus {
@@ -234,24 +184,6 @@ pub fn memory_status() -> Option<MemStatus> {
     let avail = proc_kb("/proc/meminfo", "MemAvailable:").or_else(|| proc_kb("/proc/meminfo", "MemFree:"))?;
     let mapped = proc_kb("/proc/self/status", "RssFile:").unwrap_or(0);
     Some(MemStatus { total, avail: avail.saturating_sub(mapped) })
-}
-
-#[cfg(target_os = "linux")]
-pub fn installed_memory() -> Option<u64> {
-    let dir = std::path::Path::new("/sys/devices/system/memory");
-    let block = u64::from_str_radix(std::fs::read_to_string(dir.join("block_size_bytes")).ok()?.trim(), 16).ok()?;
-    let online = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("memory"))
-        .filter(|e| std::fs::read_to_string(e.path().join("online")).map(|s| s.trim() == "1").unwrap_or(false))
-        .count() as u64;
-    (online > 0).then_some(online * block)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn installed_memory() -> Option<u64> {
-    None
 }
 
 #[cfg(target_os = "macos")]
@@ -269,22 +201,6 @@ fn sysctl_u64(name: &str) -> Option<u64> {
     })
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn cpu_brand() -> Option<String> {
-    let mut buf = [0u8; 128];
-    let mut len = buf.len();
-    if unsafe { sysctlbyname(c"machdep.cpu.brand_string".as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&buf[..len.min(buf.len())]).trim_matches(char::from(0)).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
-#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
-pub fn cpu_brand() -> Option<String> {
-    None
-}
-
 #[cfg(target_os = "macos")]
 pub fn memory_status() -> Option<MemStatus> {
     let total = sysctl_u64("hw.memsize")?;
@@ -299,13 +215,7 @@ pub fn memory_status() -> Option<MemStatus> {
 
 #[derive(Default, Clone)]
 pub struct CpuTopology {
-    pub physical_cores: u32,
-    pub logical_processors: u32,
     pub perf_cores: u32,
-    pub efficiency_cores: u32,
-    pub smt: bool,
-    pub l2_bytes_total: u64,
-    pub l3_bytes_total: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -321,141 +231,34 @@ fn cpu_list_len(s: &str) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn cache_bytes(s: &str) -> u64 {
-    let s = s.trim();
-    let (n, mul) = if let Some(k) = s.strip_suffix('K') { (k, 1024) } else if let Some(m) = s.strip_suffix('M') { (m, 1 << 20) } else { (s, 1) };
-    n.parse::<u64>().unwrap_or(0) * mul
-}
-
-#[cfg(target_os = "linux")]
 pub fn cpu_topology() -> Option<CpuTopology> {
     use std::collections::HashSet;
     let rd = |p: String| std::fs::read_to_string(p).ok();
     let logical = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
     let mut cores = HashSet::new();
-    let mut l2 = HashSet::new();
-    let mut l3 = HashSet::new();
-    let mut t = CpuTopology { logical_processors: logical, ..Default::default() };
     for cpu in 0..logical.max(1) {
         let base = format!("/sys/devices/system/cpu/cpu{cpu}");
         let core = rd(format!("{base}/topology/core_id")).unwrap_or_default();
         let pkg = rd(format!("{base}/topology/physical_package_id")).unwrap_or_default();
         cores.insert(format!("{}:{}", pkg.trim(), core.trim()));
-        for idx in 0..8 {
-            let c = format!("{base}/cache/index{idx}");
-            let Some(level) = rd(format!("{c}/level")) else { break };
-            let kind = rd(format!("{c}/type")).unwrap_or_default();
-            if kind.trim() == "Instruction" {
-                continue;
-            }
-            let shared = rd(format!("{c}/shared_cpu_list")).unwrap_or_default().trim().to_string();
-            let size = cache_bytes(&rd(format!("{c}/size")).unwrap_or_default());
-            match level.trim() {
-                "2" if l2.insert(shared.clone()) => t.l2_bytes_total += size,
-                "3" if l3.insert(shared.clone()) => t.l3_bytes_total += size,
-                _ => {}
-            }
-        }
     }
-    t.physical_cores = (cores.len() as u32).max(1);
-    t.smt = logical > t.physical_cores;
+    let physical = (cores.len() as u32).max(1);
     let atoms = rd("/sys/devices/cpu_atom/cpus".into()).map(|s| cpu_list_len(&s)).unwrap_or(0);
-    t.efficiency_cores = atoms.min(t.physical_cores);
-    t.perf_cores = (t.physical_cores - t.efficiency_cores).max(1);
-    Some(t)
+    let efficiency = atoms.min(physical);
+    Some(CpuTopology { perf_cores: (physical - efficiency).max(1) })
 }
 
 #[cfg(target_os = "macos")]
 pub fn cpu_topology() -> Option<CpuTopology> {
     let physical = sysctl_u64("hw.physicalcpu")? as u32;
-    let logical = sysctl_u64("hw.logicalcpu").unwrap_or(physical as u64) as u32;
     let perf = sysctl_u64("hw.perflevel0.physicalcpu").map(|v| v as u32).unwrap_or(physical);
-    Some(CpuTopology {
-        physical_cores: physical,
-        logical_processors: logical,
-        perf_cores: perf.min(physical).max(1),
-        efficiency_cores: physical.saturating_sub(perf),
-        smt: logical > physical,
-        l2_bytes_total: sysctl_u64("hw.perflevel0.l2cachesize").or_else(|| sysctl_u64("hw.l2cachesize")).unwrap_or(0),
-        l3_bytes_total: sysctl_u64("hw.l3cachesize").unwrap_or(0),
-    })
+    Some(CpuTopology { perf_cores: perf.min(physical).max(1) })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn cpu_topology() -> Option<CpuTopology> {
     let n = std::thread::available_parallelism().map(|n| n.get() as u32).ok()?;
-    Some(CpuTopology { physical_cores: n, logical_processors: n, perf_cores: n, ..Default::default() })
-}
-
-#[derive(Clone, Debug)]
-pub struct MemModule {
-    pub size_mb: u64,
-    pub kind: &'static str,
-    pub speed_mts: u32,
-    pub configured_mts: u32,
-}
-
-fn smbios_mem_kind(t: u8) -> &'static str {
-    match t {
-        0x18 => "DDR3",
-        0x1A => "DDR4",
-        0x1B => "LPDDR",
-        0x1C => "LPDDR2",
-        0x1D => "LPDDR3",
-        0x1E => "LPDDR4",
-        0x22 => "DDR5",
-        0x23 => "LPDDR5",
-        _ => "unknown",
-    }
-}
-
-fn rd_u16(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-
-fn rd_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-
-pub fn memory_modules() -> Vec<MemModule> {
-    let Ok(table) = std::fs::read("/sys/firmware/dmi/tables/DMI") else { return Vec::new() };
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 4 <= table.len() {
-        let typ = table[off];
-        let flen = table[off + 1] as usize;
-        if flen < 4 || off + flen > table.len() {
-            break;
-        }
-        let s = &table[off..off + flen];
-        if typ == 17 && flen >= 0x17 {
-            let raw = rd_u16(s, 0x0C);
-            let size_mb = match raw {
-                0 | 0xFFFF => 0,
-                0x7FFF if flen >= 0x20 => (rd_u32(s, 0x1C) & 0x7FFF_FFFF) as u64,
-                r if r & 0x8000 != 0 => ((r & 0x7FFF) as u64) / 1024,
-                r => r as u64,
-            };
-            if size_mb > 0 {
-                let speed = rd_u16(s, 0x15) as u32;
-                let conf = if flen >= 0x22 { rd_u16(s, 0x20) as u32 } else { 0 };
-                out.push(MemModule { size_mb, kind: smbios_mem_kind(s[0x12]), speed_mts: speed, configured_mts: conf });
-            }
-        }
-        if typ == 127 {
-            break;
-        }
-        let mut p = off + flen;
-        while p + 1 < table.len() && !(table[p] == 0 && table[p + 1] == 0) {
-            p += 1;
-        }
-        off = p + 2;
-    }
-    out
-}
-
-pub fn disable_power_throttling() -> bool {
-    false
+    Some(CpuTopology { perf_cores: n })
 }
 
 fn is_mark(cp: u32) -> bool {
@@ -521,66 +324,4 @@ pub fn vulkan_get_instance_proc_addr() -> Option<*mut c_void> {
         }
     }
     None
-}
-
-const DIRECT_PAGE: usize = 4096;
-#[cfg(target_os = "linux")]
-const DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0x10000 } else { 0x4000 };
-
-#[cfg(target_os = "linux")]
-pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().read(true).custom_flags(DIRECT).open(path).or_else(|_| std::fs::File::open(path))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
-}
-
-pub fn read_at(f: &std::fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    let mut got = 0;
-    while got < buf.len() {
-        let n = match f.read_at(&mut buf[got..], off + got as u64) {
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if n == 0 {
-            break;
-        }
-        got += n;
-        if n % DIRECT_PAGE != 0 {
-            break;
-        }
-    }
-    Ok(got)
-}
-
-#[cfg(target_os = "linux")]
-pub fn open_write_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).custom_flags(DIRECT).open(path).or_else(|_| std::fs::OpenOptions::new().write(true).open(path))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn open_write_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).open(path)
-}
-
-pub fn write_at(f: &std::fs::File, off: u64, buf: &[u8]) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(f, buf, off)
-}
-
-pub fn mark_sparse(_f: &std::fs::File) {}
-
-pub fn start_alone(_: &[&str]) -> bool {
-    false
-}
-
-pub fn lock_file(path: &std::path::Path) -> Option<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
-    (unsafe { flock(f.as_raw_fd(), 6) } == 0).then_some(f)
 }

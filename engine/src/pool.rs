@@ -87,10 +87,6 @@ impl Pool {
         Pool { shared, size, workers, gate: Mutex::new(()) }
     }
 
-    pub fn size(&self) -> usize {
-        self.size
-    }
-
     pub fn run<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) {
         if tasks == 0 {
             return;

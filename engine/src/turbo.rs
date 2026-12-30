@@ -43,7 +43,6 @@ pub struct Drafter {
     pub s: HashMap<&'static str, Buf>,
     pub ring_k: Vec<u64>,
     pub ring_v: Vec<u64>,
-    pub ring_b: Vec<vk::Buffer>,
     pub host: (u64, vk::Buffer, *mut u8),
     pub rb: (u64, vk::Buffer, *mut u8),
     pub dv: usize,
@@ -189,17 +188,15 @@ impl Drafter {
         }
         let mut ring_k = Vec::new();
         let mut ring_v = Vec::new();
-        let mut ring_b = Vec::new();
         for _ in 0..cfg.layers {
             for ring in [&mut ring_k, &mut ring_v] {
-                let (a, b) = g.buffer((RING * nkv * hd * 4) as u64)?;
+                let (a, _) = g.buffer((RING * nkv * hd * 4) as u64)?;
                 ring.push(a);
-                ring_b.push(b);
             }
         }
         let host = g.host_buffer(((8 * h + MAX_ROWS * hd) * 4) as u64)?;
         let rb = g.readback_buffer(((8 * dv + 8 * cfg.rank) * 4) as u64)?;
-        Ok(Drafter { map, cfg, w, v, pred, succ, s, ring_k, ring_v, ring_b, host, rb, dv, mask_emb, sel, conv })
+        Ok(Drafter { map, cfg, w, v, pred, succ, s, ring_k, ring_v, host, rb, dv, mask_emb, sel, conv })
     }
 
     pub fn rope_rows(&self, pos0: usize, n: usize) -> Vec<f32> {

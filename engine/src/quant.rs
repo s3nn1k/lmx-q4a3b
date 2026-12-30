@@ -390,31 +390,3 @@ pub fn dequantize(ty: u32, src: &[u8], n: usize, out: &mut [f32]) -> Result<(), 
     }
     Ok(())
 }
-
-pub struct Stats {
-    pub n: usize,
-    pub min: f32,
-    pub max: f32,
-    pub mean: f64,
-    pub std: f64,
-    pub non_finite: usize,
-}
-
-pub fn stats(v: &[f32]) -> Stats {
-    let mut s = Stats { n: v.len(), min: f32::INFINITY, max: f32::NEG_INFINITY, mean: 0.0, std: 0.0, non_finite: 0 };
-    let (mut sum, mut sq) = (0f64, 0f64);
-    for &x in v {
-        if !x.is_finite() {
-            s.non_finite += 1;
-            continue;
-        }
-        s.min = s.min.min(x);
-        s.max = s.max.max(x);
-        sum += x as f64;
-        sq += (x as f64) * (x as f64);
-    }
-    let m = (v.len() - s.non_finite).max(1) as f64;
-    s.mean = sum / m;
-    s.std = (sq / m - s.mean * s.mean).max(0.0).sqrt();
-    s
-}

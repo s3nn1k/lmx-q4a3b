@@ -73,40 +73,6 @@ impl Value {
             _ => None,
         }
     }
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Value::U8(_) => "u8",
-            Value::I8(_) => "i8",
-            Value::U16(_) => "u16",
-            Value::I16(_) => "i16",
-            Value::U32(_) => "u32",
-            Value::I32(_) => "i32",
-            Value::F32(_) => "f32",
-            Value::Bool(_) => "bool",
-            Value::Str(_) => "str",
-            Value::Arr(_) => "arr",
-            Value::U64(_) => "u64",
-            Value::I64(_) => "i64",
-            Value::F64(_) => "f64",
-        }
-    }
-    pub fn brief(&self) -> String {
-        match self {
-            Value::Str(s) => {
-                let one: String = s.chars().take(80).collect::<String>().replace('\n', "\\n");
-                if s.chars().count() > 80 { format!("\"{one}…\" ({} chars)", s.chars().count()) } else { format!("\"{one}\"") }
-            }
-            Value::Arr(a) => {
-                let head: Vec<String> = a.iter().take(6).map(|v| v.brief()).collect();
-                let ty = a.first().map(|v| v.type_name()).unwrap_or("?");
-                format!("[{ty}; {}] {}{}", a.len(), head.join(", "), if a.len() > 6 { ", …" } else { "" })
-            }
-            Value::F32(v) => format!("{v}"),
-            Value::F64(v) => format!("{v}"),
-            Value::Bool(b) => format!("{b}"),
-            other => other.as_i64().map(|v| v.to_string()).unwrap_or_default(),
-        }
-    }
 }
 
 pub const TYPES: &[(u32, &str, u64, u64)] = &[
@@ -165,11 +131,9 @@ impl TensorInfo {
 #[derive(Debug)]
 pub struct Gguf {
     pub path: PathBuf,
-    pub version: u32,
     pub kv: Vec<(String, Value)>,
     pub tensors: Vec<TensorInfo>,
     pub data_offset: u64,
-    pub file_len: u64,
     pub complete: bool,
 }
 
@@ -322,7 +286,7 @@ impl Gguf {
             }
         }
 
-        Ok(Gguf { path, version, kv, tensors, data_offset, file_len, complete })
+        Ok(Gguf { path, kv, tensors, data_offset, complete })
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -373,9 +337,6 @@ impl Model {
         &self.shards[0]
     }
 
-    pub fn tensors(&self) -> impl Iterator<Item = (&Gguf, &TensorInfo)> {
-        self.shards.iter().flat_map(|s| s.tensors.iter().map(move |t| (s, t)))
-    }
 }
 
 fn split_pattern(name: &str) -> Option<(String, u32, String)> {
@@ -386,66 +347,4 @@ fn split_pattern(name: &str) -> Option<(String, u32, String)> {
     let prefix = head.get(..head.len().checked_sub(5)?)?.to_string();
     head.get(head.len() - 5..)?.parse::<u32>().ok()?;
     Some((prefix, total, suffix))
-}
-
-pub fn layer_pattern(name: &str) -> String {
-    let mut parts: Vec<String> = name.split('.').map(str::to_string).collect();
-    if parts.len() > 2 && parts[0] == "blk" && parts[1].chars().all(|c| c.is_ascii_digit()) {
-        parts[1] = "*".into();
-    }
-    parts.join(".")
-}
-
-pub fn describe(model: &Model) -> String {
-    use std::collections::BTreeMap;
-    let mut out = String::new();
-    for s in &model.shards {
-        out.push_str(&format!(
-            "shard {} · GGUF v{} · {} metadata keys · {} tensors · data at {} · {:.2} GB on disk{}\n",
-            s.path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-            s.version,
-            s.kv.len(),
-            s.tensors.len(),
-            s.data_offset,
-            s.file_len as f64 / 1e9,
-            if s.complete { "" } else { " (incomplete — still downloading)" }
-        ));
-    }
-    for p in &model.missing {
-        out.push_str(&format!("shard {} · not on disk yet\n", p.file_name().and_then(|n| n.to_str()).unwrap_or("?")));
-    }
-    out.push_str("\n== metadata ==\n");
-    for (k, v) in &model.meta().kv {
-        out.push_str(&format!("{k:<52} {}\n", v.brief()));
-    }
-    let mut groups: BTreeMap<String, (String, Vec<u64>, u32, u64, u64)> = BTreeMap::new();
-    let mut by_type: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    for (_, t) in model.tensors() {
-        let e = groups.entry(layer_pattern(&t.name)).or_insert((t.type_name().to_string(), t.dims.clone(), 0, 0, 0));
-        e.2 += 1;
-        e.3 += t.n_bytes;
-        e.4 += t.n_elements;
-        if e.0 != t.type_name() && !e.0.contains(t.type_name()) {
-            e.0 = format!("{}/{}", e.0, t.type_name());
-        }
-        let bt = by_type.entry(t.type_name()).or_default();
-        bt.0 += t.n_bytes;
-        bt.1 += t.n_elements;
-    }
-    out.push_str(&format!("\n== tensors ({} patterns) ==\n", groups.len()));
-    for (pat, (ty, dims, count, bytes, elems)) in &groups {
-        out.push_str(&format!(
-            "{pat:<44} {ty:<12} {:<26} x{count:<4} {:>9.3} GB  {:>6.2} bpw\n",
-            format!("{dims:?}"),
-            *bytes as f64 / 1e9,
-            *bytes as f64 * 8.0 / *elems as f64
-        ));
-    }
-    out.push_str("\n== by type ==\n");
-    let total: u64 = by_type.values().map(|v| v.0).sum();
-    for (ty, (bytes, elems)) in &by_type {
-        out.push_str(&format!("{ty:<10} {:>9.3} GB  {:>8.3} B params\n", *bytes as f64 / 1e9, *elems as f64 / 1e9));
-    }
-    out.push_str(&format!("total      {:>9.3} GB\n", total as f64 / 1e9));
-    out
 }

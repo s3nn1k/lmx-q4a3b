@@ -10,7 +10,6 @@ pub enum Json {
     Obj(Vec<(String, Json)>),
 }
 
-#[allow(dead_code)]
 impl Json {
     pub fn obj() -> Self {
         Json::Obj(Vec::new())
