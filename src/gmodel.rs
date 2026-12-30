@@ -149,7 +149,6 @@ pub struct GpuModel {
     slot_class: Vec<usize>,
     class_size: Vec<u64>,
     exp_ok: bool,
-    exp_cap: usize,
     dense: Vec<bool>,
     rbias: u64,
     route_mode: u32,
@@ -260,17 +259,13 @@ fn groups(n: usize, per: usize) -> u32 {
     n.div_ceil(per) as u32
 }
 
-fn env_f32(name: &str, default: f32, lo: f32, hi: f32) -> f32 {
-    std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(lo, hi)).unwrap_or(default)
-}
-
 pub(crate) fn pack_kinds(gate: u32, up: u32) -> u32 {
     (gate & 0xFFFF) | (up << 16)
 }
 
 impl GpuModel {
     pub fn load(cpu: Arc<Model>, gpu_index: usize, max_t: usize, vram_budget: u64, draft: bool) -> Result<GpuModel, String> {
-        if cpu.cfg.gemma && std::env::var("LMX_GEMMA_GPU").is_err() {
+        if cpu.cfg.gemma {
             return Err("Gemma 4 runs on the CPU until its GPU path is fixed".into());
         }
         let dense: Vec<bool> = (0..cpu.cfg.n_layer).map(|l| l < cpu.cfg.leading_dense || !cpu.weights().any(|(n, _)| *n == format!("blk.{l}.ffn_gate_inp.weight"))).collect();
@@ -283,7 +278,6 @@ impl GpuModel {
         let mut w = HashMap::new();
         let mut names: Vec<&String> = cpu.weights().map(|(n, _)| n).collect();
         names.sort();
-        let side8: u32 = std::env::var("LMX_SIDE8").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
         for name in names {
             if name.contains("_exps.") || name == "per_layer_token_embd.weight" || name == "token_embd.weight" {
                 continue;
@@ -298,7 +292,7 @@ impl GpuModel {
                 GpuWeight { kind: "mv_f32", qs: addr, sc: 0, rows: wt.rows, cols: wt.cols }
             } else if name.ends_with("attn_k_b.weight") || name.ends_with("attn_v_b.weight") {
                 gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
-            } else if wt.cols % 32 == 0 && ((wt.ty == 30 && side8 >= 1) || (wt.ty == 0 && side8 >= 2)) {
+            } else if wt.cols % 32 == 0 && matches!(wt.ty, 0 | 30) {
                 gpu::upload_weight_q8(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
             } else {
                 gpu::upload_weight(&mut g, wt.ty, wt.rows, wt.cols, wt.row_bytes(), wt.bytes())?
@@ -443,11 +437,9 @@ impl GpuModel {
             sc.insert(name, B { a, b });
         }
         let mut bank_sc: HashMap<&'static str, B> = HashMap::new();
-        if std::env::var("LMX_NOPIPE").is_err() {
-            for &(name, n) in &sizes {
-                let (a, b) = g.buffer((NB * n.max(1) * 4) as u64)?;
-                bank_sc.insert(name, B { a, b });
-            }
+        for &(name, n) in &sizes {
+            let (a, b) = g.buffer((NB * n.max(1) * 4) as u64)?;
+            bank_sc.insert(name, B { a, b });
         }
         let (a, b) = g.buffer((c.vocab.max(1) * 4) as u64)?;
         sc.insert("out", B { a, b });
@@ -654,11 +646,10 @@ impl GpuModel {
         class_size.sort_unstable();
         class_size.dedup();
         let layer_class: Vec<usize> = layer_size.iter().map(|s| class_size.iter().position(|x| x == s).unwrap_or(0)).collect();
-        let margin = std::env::var("LMX_MARGIN_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or((vram_budget / 5 >> 20).clamp(1200, 2500)) << 20;
+        let margin = ((vram_budget / 5 >> 20).clamp(1200, 2500)) << 20;
         let dfl_plan = draft;
         let mtp_extra = if mtp || dfl_plan { state_bytes.iter().map(|s| s.1).sum::<u64>() * if dfl_plan { DF_CK } else { 1 } + (8 * c.vocab * 4) as u64 } else { 0 } + if dfl_plan { 520u64 << 20 } else { 0 };
         let free = vram_budget.saturating_sub(g.vram_used + margin + mtp_extra);
-        let cap = std::env::var("LMX_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let n_attn = kc.iter().filter(|k| k.is_some()).count();
         let kv_need = n_attn * max_pages;
         let mut slots = Vec::new();
@@ -687,7 +678,7 @@ impl GpuModel {
         }
         let n = slots.len();
         let stream_slot = layer_size.iter().copied().max().unwrap_or(0) as usize;
-        let stream_n = std::env::var("LMX_STREAM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(48);
+        let stream_n = 48;
         let stream_cap = stream_slot * stream_n;
         let stream = if gpu_exp && stream_cap > 0 { Some(g.host_buffer(stream_cap as u64)?) } else { None };
         let mut gm = GpuModel {
@@ -725,7 +716,6 @@ impl GpuModel {
             layer_class,
             class_size,
             exp_ok: gpu_exp,
-            exp_cap: cap,
             kv_pt,
             kv_row,
             kvq,
@@ -752,10 +742,10 @@ impl GpuModel {
             ck_t: u32::MAX,
             ck_n: 1,
             want_all: false,
-            lam: std::env::var("LMX_CBIAS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.2),
-            prot: std::env::var("LMX_CPROT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5),
+            lam: 0.2,
+            prot: 5,
             drafter: None,
-            tap_mode: match std::env::var("LMX_TAP").as_deref() { Ok("mean") => 1, Ok("s0") => 2, Ok("s1") => 3, Ok("s2") => 4, Ok("s3") => 5, _ => if cpu.cfg.hc <= 1 { 1 } else { 0 } },
+            tap_mode: if cpu.cfg.hc <= 1 { 1 } else { 0 },
             tap_row: 0,
             tap_layers: Vec::new(),
             tap_buf: None,
@@ -765,8 +755,8 @@ impl GpuModel {
             easy: 2,
             late_run: false,
             marks: Vec::new(),
-            late_share: env_f32("LMX_LATE_SHARE", 0.2, 0.0, 1.0),
-            late_cap: env_f32("LMX_LATE_CAP", 0.35, 0.0, 1.0),
+            late_share: 0.2,
+            late_cap: 0.35,
             lag: 3,
             swap_most: 12,
             share: 2,
@@ -795,7 +785,7 @@ impl GpuModel {
         if gpu_exp && n > 0 {
             gm.pick_moe()?;
         }
-        if gpu_exp && n > 0 && std::env::var("LMX_NOZS").is_err() {
+        if gpu_exp && n > 0 {
             let stride = (128 + 2 * dm.h + 63) & !63;
             let mail = gm.g.mailbox_buffer(((c.n_layer * ZT * stride + 64 + dm.pe) * 4) as u64)?;
             unsafe { std::ptr::write_bytes(mail.2, 0, (c.n_layer * ZT * stride + 64 + dm.pe) * 4) };
@@ -814,12 +804,8 @@ impl GpuModel {
             gm.g.dispatch("waitf", &p, 1);
             gm.g.submit_wait()?;
             let per = t0.elapsed().as_secs_f64() / calib as f64;
-            let mut iters = ((0.25 / per.max(1e-9)) as u64).clamp(20_000, 1_000_000) as u32;
-            let mut total = ((1.0 / per.max(1e-9)) as u64).clamp(80_000, 4_000_000) as u32;
-            if let Some(v) = std::env::var("LMX_ZS_POLLS").ok().and_then(|v| v.parse::<u32>().ok()) {
-                iters = v.max(1);
-                total = iters.saturating_mul(4);
-            }
+            let iters = ((0.25 / per.max(1e-9)) as u64).clamp(20_000, 1_000_000) as u32;
+            let total = ((1.0 / per.max(1e-9)) as u64).clamp(80_000, 4_000_000) as u32;
             crate::ipc::log("info", format!("gpu wait budget {iters} polls per wait, {total} per step ({:.2} us each)", per * 1e6));
             let late_n = c.n_layer * (LATE_HEAD + ZT * dm.h) * 4;
             let late = gm.g.mailbox_buffer(late_n as u64)?;
@@ -927,11 +913,6 @@ impl GpuModel {
 
     fn pick_head(&mut self) -> Result<(), String> {
         use std::sync::atomic::Ordering::Relaxed;
-        match std::env::var("LMX_MVX").as_deref() {
-            Ok("0") => return Ok(gpu::MVX.store(false, Relaxed)),
-            Ok("1") => return Ok(gpu::MVX.store(true, Relaxed)),
-            _ => {}
-        }
         let Some(head) = self.w.get("output.weight") else { return Ok(()) };
         let (rows, cols) = (head.rows, head.cols);
         if head.kind != "mv_q8" || rows < 2048 || cols > 4096 {
@@ -964,21 +945,18 @@ impl GpuModel {
 
     fn pick_moe(&mut self) -> Result<(), String> {
         let (h, ff, nu) = (self.dm.h, self.dm.ff, self.dm.nu.clamp(1, 8));
-        let forced = std::env::var("LMX_MOEK").ok();
         let mut pick: HashMap<[u32; 3], bool> = HashMap::new();
         for l in 0..self.exp_kind.len() {
             let k = self.exp_kind[l];
             if k == [0, 0, 0] || pick.contains_key(&k) {
                 continue;
             }
-            let x = h <= 3072 && match forced.as_deref() {
-                Some("old") => false,
-                Some("new") => true,
-                _ => {
-                    let (to, tx) = self.time_moe(l, h, ff, nu)?;
-                    eprintln!("expert kernels for types {k:?}: {} ({:.3} ms new, {:.3} ms old per layer)", if tx < to { "new" } else { "old" }, tx * 1e3, to * 1e3);
-                    tx < to
-                }
+            let x = if h <= 3072 {
+                let (to, tx) = self.time_moe(l, h, ff, nu)?;
+                eprintln!("expert kernels for types {k:?}: {} ({:.3} ms new, {:.3} ms old per layer)", if tx < to { "new" } else { "old" }, tx * 1e3, to * 1e3);
+                tx < to
+            } else {
+                false
             };
             pick.insert(k, x);
         }
@@ -1414,7 +1392,7 @@ impl GpuModel {
             self.g.dispatch("attn_comb", &p, dm.nh as u32);
         } else if self.split && self.kvq == 1 && n <= ZT && sinks.is_none() {
             self.split_attn(kc.a, vc.a, pos0, n, win, scale);
-        } else if dm.nh / dm.nkv <= 8 && dm.hd <= 512 && std::env::var("LMX_OLDATTN").is_err() {
+        } else if dm.nh / dm.nkv <= 8 && dm.hd <= 512 {
             self.g.dispatch("attn_gqa", &p, (n * dm.nkv) as u32);
         } else {
             self.g.dispatch("attn", &p, (n * dm.nh) as u32);
@@ -1698,9 +1676,6 @@ impl GpuModel {
         self.run_experts(l, n, both);
         if !self.marks.is_empty() {
             self.marks[l] = self.g.hand_over()?;
-        }
-        if std::env::var("LMX_ZSBAR").is_ok() {
-            self.g.barrier();
         }
         let from = l.checked_sub(self.lag).filter(|&f| self.late_ok(f));
         let late = self.zs.as_ref().unwrap().late.0 + (from.unwrap_or(0) * (LATE_HEAD + ZT * dm.h) * 4) as u64;
@@ -2014,10 +1989,9 @@ impl GpuModel {
     }
 
     pub fn warm_step(&mut self, max: usize) -> Result<usize, String> {
-        if !self.exp_ok || self.slot_of.len() >= self.exp_cap {
+        if !self.exp_ok {
             return Ok(0);
         }
-        let max = max.min(self.exp_cap - self.slot_of.len());
         let mut free: Vec<Vec<usize>> = vec![Vec::new(); self.slot_class.iter().max().map(|m| m + 1).unwrap_or(0)];
         for (s, o) in self.owner.iter().enumerate().rev() {
             if o.is_none() {
@@ -2143,8 +2117,7 @@ impl GpuModel {
         let mut moves: Vec<(vk::Buffer, u64, Vec<&[u8]>)> = Vec::new();
         for (i, (cnt, key)) in cand.into_iter().enumerate() {
             let kc = self.layer_class[key / ne];
-            let room = self.slot_of.len() < self.exp_cap;
-            let slot = match (0..self.owner.len()).find(|&s| room && self.owner[s].is_none() && self.slot_class[s] == kc) {
+            let slot = match (0..self.owner.len()).find(|&s| self.owner[s].is_none() && self.slot_class[s] == kc) {
                 Some(s) => s,
                 None => {
                     let Some((vs, vc)) = self
@@ -2413,10 +2386,10 @@ impl GpuModel {
             return Err(format!("context limit of {} tokens reached", self.max_t));
         }
         self.ensure_kv(pos0 + n)?;
-        if n > NB || (n >= PIPE_MIN && self.bank.is_some() && std::env::var("LMX_NOPIPE").is_err()) {
+        if n > NB || (n >= PIPE_MIN && self.bank.is_some()) {
             return self.forward_pipe(sess, toks, want_logits);
         }
-        let defer = n == 1 && self.zs_live() && self.cpu.cfg.ple_layer.is_some() && self.may_defer() && std::env::var("LMX_NODEFER").is_err();
+        let defer = n == 1 && self.zs_live() && self.cpu.cfg.ple_layer.is_some() && self.may_defer();
         self.prologue_ex(toks, pos0, sess.h1, sess.h2, defer);
         self.defer_ple = defer;
         self.ple_req = (toks[0], sess.h1, sess.h2);
@@ -2686,7 +2659,7 @@ impl GpuModel {
         let dm = self.dm;
         let n = toks.len();
         let pos0 = sess.pos;
-        let zs = n <= ZT && self.zs_live() && (n == 1 || std::env::var("LMX_NOZSN").is_err());
+        let zs = n <= ZT && self.zs_live();
         let relayed = zs && self.relayed();
         self.marks = if relayed { vec![0; c.n_layer] } else { Vec::new() };
         self.late_run = zs && !relayed && self.writing && self.late_share > 0.0 && !self.plain() && !c.gemma && self.dense.iter().all(|d| !d);
@@ -2843,7 +2816,7 @@ impl GpuModel {
 impl GpuModel {
     pub fn attach_drafter(&mut self, dir: &std::path::Path) -> Result<(), String> {
         let vocab = self.cpu.cfg.vocab;
-        let dv = std::env::var("LMX_DVOCAB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(65536).min(vocab);
+        let dv = 65536usize.min(vocab);
         let d = crate::turbo::Drafter::load(&mut self.g, dir, dv)?;
         self.tap_layers = d.cfg.taps.clone();
         self.tap_buf = Some(B { a: d.s["taps"].a, b: d.s["taps"].b });
@@ -3095,12 +3068,6 @@ impl GpuModel {
     }
 
     pub fn start_warm_after(&mut self, wait: bool, delay_secs: u64, report: bool) {
-        if std::env::var("LMX_NOWARM").is_ok() {
-            if report {
-                warm_report_end();
-            }
-            return;
-        }
         let cpu = Arc::clone(&self.cpu);
         let (nl, ne) = (cpu.cfg.n_layer, cpu.cfg.n_expert);
         let mut order: Vec<(f32, usize)> = (0..nl * ne).filter(|k| !self.slot_of.contains_key(k) && !self.dense[k / ne]).map(|k| (self.counts[k], k)).collect();
@@ -3113,53 +3080,40 @@ impl GpuModel {
         let total = crate::os::memory_status().map(|m| m.total).unwrap_or(0);
         let reserve = (total / 4).max(4 << 30);
         let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let workers = std::env::var("LMX_WARMT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
-        let t0 = Instant::now();
-        let handles: Vec<_> = (0..workers)
-            .map(|w| {
-                let (cpu, order, next, stop) = (Arc::clone(&cpu), Arc::clone(&order), Arc::clone(&next), Arc::clone(&self.warm_stop));
-                std::thread::spawn(move || {
-                    crate::os::background_priority();
-                    let t0 = Instant::now();
-                    while t0.elapsed().as_secs() < delay_secs {
-                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= order.len() || stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        if i % 16 == 0 && crate::os::memory_status().map(|m| m.avail < reserve).unwrap_or(true) {
-                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                            break;
-                        }
-                        let k = order[i];
-                        std::hint::black_box(crate::os::warm(&cpu.expert_bytes(k / ne, k % ne)));
-                        if report {
-                            WARM_DONE.fetch_max(i + 1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                    if w == 0 {
-                        let got = next.load(std::sync::atomic::Ordering::Relaxed).min(order.len());
-                        if report {
-                            WARM_DONE.store(got, std::sync::atomic::Ordering::Relaxed);
-                            warm_report_end();
-                        }
-                        crate::ipc::log("info", format!("ram warm-up stopped at {} of {} experts after {:.1}s", got, order.len(), t0.elapsed().as_secs_f64()));
-                    }
-                })
-            })
-            .collect();
+        let (cpu, order, next, stop) = (Arc::clone(&cpu), Arc::clone(&order), Arc::clone(&next), Arc::clone(&self.warm_stop));
+        let handle = std::thread::spawn(move || {
+            crate::os::background_priority();
+            let t0 = Instant::now();
+            while t0.elapsed().as_secs() < delay_secs {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= order.len() || stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                if i % 16 == 0 && crate::os::memory_status().map(|m| m.avail < reserve).unwrap_or(true) {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                let k = order[i];
+                std::hint::black_box(crate::os::warm(&cpu.expert_bytes(k / ne, k % ne)));
+                if report {
+                    WARM_DONE.fetch_max(i + 1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let got = next.load(std::sync::atomic::Ordering::Relaxed).min(order.len());
+            if report {
+                WARM_DONE.store(got, std::sync::atomic::Ordering::Relaxed);
+                warm_report_end();
+            }
+            crate::ipc::log("info", format!("ram warm-up stopped at {} of {} experts after {:.1}s", got, order.len(), t0.elapsed().as_secs_f64()));
+        });
         if wait {
-            for h in handles {
-                let _ = h.join();
-            }
-            if std::env::var("LMX_WARMLOG").is_ok() {
-                eprintln!("warmed {} experts in {:.1}s", next.load(std::sync::atomic::Ordering::Relaxed).min(order.len()), t0.elapsed().as_secs_f64());
-            }
+            let _ = handle.join();
             self.warm_stop.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3197,21 +3151,4 @@ mod tests {
         assert!(kv_row_words(256, 4, 1) < kv_row_words(256, 4, 0));
     }
 
-    #[test]
-    fn env_f32_parses_clamps_and_falls_back() {
-        let name = "LMX_TEST_ENV_F32";
-        std::env::remove_var(name);
-        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.2);
-        std::env::set_var(name, "0.6");
-        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.6);
-        std::env::set_var(name, "junk");
-        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.2);
-        std::env::set_var(name, "1.7");
-        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 1.0);
-        std::env::set_var(name, "-0.5");
-        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.0);
-        std::env::set_var(name, "NaN");
-        assert_eq!(env_f32(name, 0.2, 0.0, 1.0), 0.2);
-        std::env::remove_var(name);
-    }
 }

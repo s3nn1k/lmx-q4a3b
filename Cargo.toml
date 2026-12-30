@@ -1,10 +1,10 @@
 [package]
-name = "lmx-engine"
-version = "0.3.0"
+name = "lmx"
+version = "0.1.0"
 edition = "2021"
 publish = false
 authors = ["LocalMaxxer contributors"]
-description = "LocalMaxxer inference engine"
+description = "Local SSE inference server for Qwen4-35B-A3B on Apple Silicon"
 
 [dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }

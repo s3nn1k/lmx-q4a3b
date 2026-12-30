@@ -389,23 +389,26 @@ impl GpuState {
     }
 }
 
+pub const MODEL_ID: &str = "qwen4-35b-a3b";
+
 pub fn models_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("LMX_MODELS") {
-        return PathBuf::from(p);
-    }
-    let exe = std::env::current_exe().unwrap_or_default();
-    let mut candidates = Vec::new();
-    if let Some(dir) = exe.parent() {
-        candidates.push(dir.join("models"));
-        let mut up = dir.to_path_buf();
-        for _ in 0..4 {
-            if let Some(p) = up.parent() {
-                up = p.to_path_buf();
-                candidates.push(up.join("models"));
-            }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let exe_dir = std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf));
+    choose_models_dir(&cwd, exe_dir.as_deref())
+}
+
+fn choose_models_dir(cwd: &Path, exe_dir: Option<&Path>) -> PathBuf {
+    let cwd_models = cwd.join(".models");
+    let mut candidates = vec![cwd_models.clone()];
+    if let Some(dir) = exe_dir {
+        if let Some(root) = dir.parent() {
+            candidates.push(root.join(".models"));
+        }
+        if let Some(root) = dir.parent().and_then(Path::parent) {
+            candidates.push(root.join(".models"));
         }
     }
-    candidates.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from("models"))
+    candidates.into_iter().find(|path| path.is_dir()).unwrap_or(cwd_models)
 }
 
 fn is_weights(name: &str) -> bool {
@@ -475,16 +478,14 @@ pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
 }
 
 pub fn drafter_dir(id: &str) -> Option<PathBuf> {
-    if std::env::var("LMX_NOTURBO").is_ok() {
-        return None;
-    }
     let rd = std::fs::read_dir(models_dir().join(id)).ok()?;
     rd.flatten().map(|e| e.path()).find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).map(|n| n == "turbo").unwrap_or(false) && p.join("model.safetensors").is_file() && p.join("config.json").is_file())
 }
 
-pub fn load(id: &str, context: usize, prefer: Option<&str>, turbo: bool) -> Result<Engine, String> {
-    let tdir = if turbo { drafter_dir(id) } else { None };
-    let path = find_variant(id, prefer).ok_or(format!("{id} is not downloaded yet"))?;
+pub fn load(context: usize) -> Result<Engine, String> {
+    let id = MODEL_ID;
+    let tdir = drafter_dir(id);
+    let path = find_variant(id, Some("ud_iq2_xxs")).ok_or_else(|| format!("{id} is not downloaded in {}", models_dir().join(id).display()))?;
     ipc::log("info", format!("loading {}", path.display()));
     let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
     let head = gguf::Gguf::open(&path)?;
@@ -822,9 +823,6 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     gpu_guard.model.writing = false;
     gpu_guard.stop = None;
-    if let Some(r) = gpu_guard.model.g.prof_report() {
-        ipc::log("info", r);
-    }
     drop(gpu_guard);
     if let Some(lead) = strayed {
         return Ok(Err(lead));
@@ -1537,6 +1535,39 @@ mod tests {
         assert_eq!(candidate_dirs(&subdirs, Some("../qwen4-35b-a3b")), default);
         assert_eq!(candidate_dirs(&subdirs, Some("unsloth/UD-IQ2_XXS")), default);
         assert_eq!(candidate_dirs(&subdirs, Some("..")), default);
+    }
+
+    fn temp_models_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lmx-models-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn choose_models_dir_prefers_cwd_then_exe_parents_then_fallback() {
+        let root = temp_models_root("choose");
+        let cwd = root.join("project");
+        let bin = root.join("bin");
+        let release = root.join("target").join("release");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&release).unwrap();
+
+        assert_eq!(choose_models_dir(&cwd, Some(&bin)), cwd.join(".models"));
+
+        std::fs::create_dir_all(cwd.join(".models")).unwrap();
+        std::fs::create_dir_all(root.join(".models")).unwrap();
+        assert_eq!(choose_models_dir(&cwd, Some(&bin)), cwd.join(".models"));
+
+        std::fs::remove_dir_all(cwd.join(".models")).unwrap();
+        assert_eq!(choose_models_dir(&cwd, Some(&bin)), root.join(".models"));
+
+        std::fs::remove_dir_all(root.join(".models")).unwrap();
+        assert_eq!(choose_models_dir(&cwd, Some(&release)), cwd.join(".models"));
+
+        std::fs::create_dir_all(root.join(".models")).unwrap();
+        assert_eq!(choose_models_dir(&cwd, Some(&release)), root.join(".models"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

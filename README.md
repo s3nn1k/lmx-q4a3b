@@ -1,46 +1,56 @@
-# localmax
+# lmx-q4a3b
 
-Форк движка LocalMaxxer: подкоманда `api` даёт OpenAI-совместимый SSE-сервер с
-инструментами для pi. Модель - Qwen 4 35B-A3B.
+Локальный OpenAI-совместимый SSE-сервер для pi: форк движка LocalMaxxer, одна
+модель Qwen 4 35B-A3B (UD-IQ2_XXS + драфтер DFlash2), Apple Silicon/macOS
+(Vulkan через MoltenVK), контекст 262144, KV q4, один запрос за раз, только
+`stream: true`.
 
 ## Сборка
 
-Нужны Rust и glslang, на macOS ещё MoltenVK.
+Нужны Rust с cargo и glslang; на macOS molten-vk ставится через brew.
 
 ```sh
 brew install glslang molten-vk
-cd engine
-LMX_GLSLANG=/opt/homebrew/bin/glslang MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release
+make build
+make test
 ```
 
-Тесты:
-`LMX_GLSLANG=/opt/homebrew/bin/glslang MACOSX_DEPLOYMENT_TARGET=13.0 cargo test --release`.
+`make build` собирает release-бинарь и копирует его в `bin/lmx`; `make test`
+запускает тесты. Если `glslang` не в `PATH`, путь задаётся `LMX_GLSLANG`.
 
 ## Модель
 
-Файлы лежат в `<models>/qwen4-35b-a3b/`:
+Модель лежит в `.models/qwen4-35b-a3b/`. Нужны файлы:
 
-- `unsloth-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf` и
-  `...-00002-of-00002.gguf` - веса Qwen 4 35B-A3B, квант UD-IQ2_XXS;
-- `turbo/config.json` и `turbo/model.safetensors` - драфтер DFlash2, 790 МБ.
+- `unsloth-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`
+- `unsloth-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf`
+- `turbo/config.json`
+- `turbo/model.safetensors`
 
-Без `--variant` движок ищет веса сначала в самом каталоге модели, затем в его
-подкаталогах по алфавиту.
+Подкаталог варианта выбирается первым, если его имя (без учёта регистра, `_` как
+`-`) равно `ud_iq2_xxs` или оканчивается на `-ud_iq2_xxs`; иначе веса ищутся в
+корне модели и остальных подкаталогах по алфавиту. Сервер ищет `.models` в
+текущем каталоге, затем рядом с бинарём (`../.models` для `bin/lmx`,
+`../../.models` для `target/release/lmx`); запуск из корня репозитория берёт
+корневой `.models`.
 
 ## Запуск
 
 ```sh
-LMX_MODELS="$HOME/Library/Application Support/LocalMaxxer/models" ./engine/target/release/lmx-engine api --model qwen4-35b-a3b --variant ud_iq2_xxs --port 8090
+./bin/lmx
+./bin/lmx --host 127.0.0.1 --port 8090 --context 262144
 ```
 
-- контекст по умолчанию 262144, `--context` меняет его в диапазоне
-  2048..1048576;
-- KV-кеш по умолчанию q4, `LMX_KV_Q8=1` включает q8, `LMX_KVF16=1` - fp16;
-- готовность -> JSON-строка `{"event":"ready",...}` в stdout, дальше сервер
-  слушает порт и выполняет один запрос за раз;
-- `GET /v1/models` -> список моделей;
-- `POST /v1/chat/completions` только с `stream:true` -> SSE-чанки OpenAI:
-  content, reasoning_content, tool_calls, usage, `[DONE]`.
+Флаги: `--host` (по умолчанию `127.0.0.1`), `--port` (`8090`), `--context`
+(`262144`, допустимо 2048..1048576), `--version` (`lmx <version>`). Готовность
+пишется в stdout строкой JSON `{"event":"ready",...}`; после неё сервер слушает
+порт.
+
+Переменные окружения:
+
+- `LMX_KV_Q8=1` - KV-кеш q8 вместо q4;
+- `LMX_KVF16=1` - KV-кеш fp16;
+- `LMX_STATS=1` - строка статистики генерации в stderr.
 
 ## Подключение pi
 
@@ -79,15 +89,17 @@ LMX_MODELS="$HOME/Library/Application Support/LocalMaxxer/models" ./engine/targe
 }
 ```
 
-Затем `pi --provider localmax --model qwen4-35b-a3b`.
+Затем:
 
-## Замеры M1 Pro 16 ГБ, macOS 27, контекст 262144
+```sh
+pi --provider localmax --model qwen4-35b-a3b
+```
 
-- GPU-путь экспертов включён для mixed-quant UD-IQ2_XXS (gate/up разных типов):
-  5665 слотов кеша, 8.67 ГБ VRAM;
-- загрузка модели ~20 с, прогрев экспертов 5–20 с;
-- префилл ~70 tok/s на промпте 6.4k токенов;
-- декодирование ~33-35 tok/s;
-- needle: q8 на 107K - HIT за 1535 с, q4 на 191K - HIT за 3373 с;
-- префикс-кеш: запрос с тем же началом - TTFT 1–4 с;
-- второй запрос ждёт, пока завершится первый.
+## Ограничения
+
+- Только macOS на Apple Silicon; CPU-fallback нет.
+- Один запрос за раз: следующий ждёт завершения текущего.
+- `POST /v1/chat/completions` принимает только `stream: true`.
+- Инструменты доступны через поле `tools` в запросе.
+- `temperature`, `top_p` и `tool_choice` из запроса не учитываются: выборка
+  задаётся `reasoning_effort`.

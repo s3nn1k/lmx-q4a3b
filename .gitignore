@@ -1,1 +1,4 @@
-engine/target/
+/target
+/bin/
+/.bin/
+/.models/
