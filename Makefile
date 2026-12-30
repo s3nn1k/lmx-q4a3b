@@ -1,4 +1,10 @@
-.PHONY: build test
+.PHONY: install build test
+
+PATH := $(HOME)/.cargo/bin:/opt/homebrew/bin:$(PATH)
+export PATH
+
+install:
+	./scripts/install.sh
 
 build:
 	cargo build --release

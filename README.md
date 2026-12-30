@@ -5,27 +5,39 @@
 (Vulkan через MoltenVK), контекст 262144, KV q4, один запрос за раз, только
 `stream: true`.
 
-## Сборка
+## Установка
 
-Нужны Rust с cargo и glslang; на macOS molten-vk ставится через brew.
+Нужны macOS на Apple Silicon и Xcode Command Line Tools. `make install`
+запускает `scripts/install.sh`: ставит через Homebrew `glslang` и `molten-vk` (и
+Rust, если нет `cargo`), скачивает модель в `.models/` и собирает `bin/lmx`.
 
 ```sh
-brew install glslang molten-vk
-make build
+git clone https://github.com/s3nn1k/lmx-q4a3b.git
+cd lmx-q4a3b
+make install
+./bin/lmx
+```
+
+Сборка и тесты по отдельности:
+
+```sh
+make build   # release-бинарь в bin/lmx
 make test
 ```
 
-`make build` собирает release-бинарь и копирует его в `bin/lmx`; `make test`
-запускает тесты. Если `glslang` не в `PATH`, путь задаётся `LMX_GLSLANG`.
+Если `glslang` не в `PATH`, путь задаётся `LMX_GLSLANG`.
 
 ## Модель
 
-Модель лежит в `.models/qwen4-35b-a3b/`. Нужны файлы:
+Модель лежит в `.models/qwen4-35b-a3b/`; `make install` скачивает её с Hugging
+Face (уже скачанные файлы проверяются по размеру и пропускаются):
 
-- `unsloth-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`
-- `unsloth-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf`
-- `turbo/config.json`
-- `turbo/model.safetensors`
+- веса - `unsloth/Qwen4-35B-A3B-GGUF`, каталог `UD-IQ2_XXS`:
+  - `unsloth-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`
+  - `unsloth-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf`
+- драфтер - `RadixArk/Qwen4-35B-A3B-Dflash2`:
+  - `turbo/config.json`
+  - `turbo/model.safetensors`
 
 Подкаталог варианта выбирается первым, если его имя (без учёта регистра, `_` как
 `-`) равно `ud_iq2_xxs` или оканчивается на `-ud_iq2_xxs`; иначе веса ищутся в
