@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODEL_DIR="$REPO_ROOT/.models/qwen4-35b-a3b"
+MODEL_DIR="$REPO_ROOT/models/qwen4-35b-a3b"
 WEIGHTS_URL="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS"
 DRAFTER_URL="https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main"
 
@@ -58,7 +58,7 @@ if ! command -v cargo &>/dev/null; then
     brew_ensure rust
 fi
 
-log "Модель (.models/qwen4-35b-a3b)..."
+log "Модель (models/qwen4-35b-a3b)..."
 fetch "$WEIGHTS_URL/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf" \
     "$MODEL_DIR/unsloth-UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf" 12396617824
 fetch "$WEIGHTS_URL/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf" \

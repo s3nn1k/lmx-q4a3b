@@ -1,15 +1,14 @@
 .PHONY: install build test
 
-PATH := $(HOME)/.cargo/bin:/opt/homebrew/bin:$(PATH)
-export PATH
+CARGO := $(shell PATH="$(HOME)/.cargo/bin:/opt/homebrew/bin:$$PATH" command -v cargo 2>/dev/null || echo cargo)
 
 install:
 	./scripts/install.sh
 
 build:
-	cargo build --release
+	$(CARGO) build --release
 	mkdir -p bin
 	cp target/release/lmx bin/lmx
 
 test:
-	cargo test --release
+	$(CARGO) test --release

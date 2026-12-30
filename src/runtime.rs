@@ -398,14 +398,14 @@ pub fn models_dir() -> PathBuf {
 }
 
 fn choose_models_dir(cwd: &Path, exe_dir: Option<&Path>) -> PathBuf {
-    let cwd_models = cwd.join(".models");
+    let cwd_models = cwd.join("models");
     let mut candidates = vec![cwd_models.clone()];
     if let Some(dir) = exe_dir {
         if let Some(root) = dir.parent() {
-            candidates.push(root.join(".models"));
+            candidates.push(root.join("models"));
         }
         if let Some(root) = dir.parent().and_then(Path::parent) {
-            candidates.push(root.join(".models"));
+            candidates.push(root.join("models"));
         }
     }
     candidates.into_iter().find(|path| path.is_dir()).unwrap_or(cwd_models)
@@ -1553,20 +1553,20 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&release).unwrap();
 
-        assert_eq!(choose_models_dir(&cwd, Some(&bin)), cwd.join(".models"));
+        assert_eq!(choose_models_dir(&cwd, Some(&bin)), cwd.join("models"));
 
-        std::fs::create_dir_all(cwd.join(".models")).unwrap();
-        std::fs::create_dir_all(root.join(".models")).unwrap();
-        assert_eq!(choose_models_dir(&cwd, Some(&bin)), cwd.join(".models"));
+        std::fs::create_dir_all(cwd.join("models")).unwrap();
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        assert_eq!(choose_models_dir(&cwd, Some(&bin)), cwd.join("models"));
 
-        std::fs::remove_dir_all(cwd.join(".models")).unwrap();
-        assert_eq!(choose_models_dir(&cwd, Some(&bin)), root.join(".models"));
+        std::fs::remove_dir_all(cwd.join("models")).unwrap();
+        assert_eq!(choose_models_dir(&cwd, Some(&bin)), root.join("models"));
 
-        std::fs::remove_dir_all(root.join(".models")).unwrap();
-        assert_eq!(choose_models_dir(&cwd, Some(&release)), cwd.join(".models"));
+        std::fs::remove_dir_all(root.join("models")).unwrap();
+        assert_eq!(choose_models_dir(&cwd, Some(&release)), cwd.join("models"));
 
-        std::fs::create_dir_all(root.join(".models")).unwrap();
-        assert_eq!(choose_models_dir(&cwd, Some(&release)), root.join(".models"));
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        assert_eq!(choose_models_dir(&cwd, Some(&release)), root.join("models"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

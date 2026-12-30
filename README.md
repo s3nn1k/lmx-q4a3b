@@ -9,7 +9,7 @@
 
 Нужны macOS на Apple Silicon и Xcode Command Line Tools. `make install`
 запускает `scripts/install.sh`: ставит через Homebrew `glslang` и `molten-vk` (и
-Rust, если нет `cargo`), скачивает модель в `.models/` и собирает `bin/lmx`.
+Rust, если нет `cargo`), скачивает модель в `models/` и собирает `bin/lmx`.
 
 ```sh
 git clone https://github.com/s3nn1k/lmx-q4a3b.git
@@ -29,7 +29,7 @@ make test
 
 ## Модель
 
-Модель лежит в `.models/qwen4-35b-a3b/`; `make install` скачивает её с Hugging
+Модель лежит в `models/qwen4-35b-a3b/`; `make install` скачивает её с Hugging
 Face (уже скачанные файлы проверяются по размеру и пропускаются):
 
 - веса - `unsloth/Qwen4-35B-A3B-GGUF`, каталог `UD-IQ2_XXS`:
@@ -41,10 +41,10 @@ Face (уже скачанные файлы проверяются по разм�
 
 Подкаталог варианта выбирается первым, если его имя (без учёта регистра, `_` как
 `-`) равно `ud_iq2_xxs` или оканчивается на `-ud_iq2_xxs`; иначе веса ищутся в
-корне модели и остальных подкаталогах по алфавиту. Сервер ищет `.models` в
-текущем каталоге, затем рядом с бинарём (`../.models` для `bin/lmx`,
-`../../.models` для `target/release/lmx`); запуск из корня репозитория берёт
-корневой `.models`.
+корне модели и остальных подкаталогах по алфавиту. Сервер ищет `models` в
+текущем каталоге, затем рядом с бинарём (`../models` для `bin/lmx`,
+`../../models` для `target/release/lmx`); запуск из корня репозитория берёт
+корневой `models`.
 
 ## Запуск
 
