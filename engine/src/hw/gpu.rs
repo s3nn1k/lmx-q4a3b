@@ -32,7 +32,7 @@ pub struct Vk {
 
 impl Vk {
     pub fn new() -> Result<Self, String> {
-        let gipa = os::vulkan_get_instance_proc_addr().ok_or(if cfg!(windows) { "Vulkan loader (vulkan-1.dll) not found — update your GPU driver" } else if cfg!(target_os = "macos") { "Vulkan (MoltenVK) not found — reinstall LocalMaxxer or run: brew install molten-vk" } else { "Vulkan loader (libvulkan.so.1) not found — install your distro's Vulkan driver (e.g. mesa-vulkan-drivers)" })?;
+        let gipa = os::vulkan_get_instance_proc_addr().ok_or("Vulkan (MoltenVK) not found — reinstall LocalMaxxer or run: brew install molten-vk")?;
         let entry = unsafe {
             ash::Entry::from_static_fn(ash::StaticFn {
                 get_instance_proc_addr: std::mem::transmute::<*mut std::ffi::c_void, vk::PFN_vkGetInstanceProcAddr>(gipa),
@@ -54,10 +54,9 @@ impl Vk {
             .api_version(api);
         let port = [c"VK_KHR_portability_enumeration".as_ptr()];
         let mut ci = vk::InstanceCreateInfo::default().application_info(&app);
-        let has_port = cfg!(target_os = "macos")
-            && unsafe { entry.enumerate_instance_extension_properties(None) }
-                .map(|v| v.iter().any(|e| e.extension_name_as_c_str().map(|n| n == c"VK_KHR_portability_enumeration").unwrap_or(false)))
-                .unwrap_or(false);
+        let has_port = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .map(|v| v.iter().any(|e| e.extension_name_as_c_str().map(|n| n == c"VK_KHR_portability_enumeration").unwrap_or(false)))
+            .unwrap_or(false);
         if has_port {
             ci = ci.enabled_extension_names(&port).flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
         }

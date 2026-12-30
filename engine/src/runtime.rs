@@ -63,13 +63,9 @@ impl Drop for Warming {
 }
 
 pub fn await_warm(cancel: &AtomicBool) {
-    while cfg!(target_os = "macos") && WARMING.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+    while WARMING.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-}
-
-pub fn start_ram_warm(e: &Engine) {
-    e.gpu.lock().unwrap_or_else(|p| p.into_inner()).model.start_warm_reported();
 }
 
 struct WarmBar;
@@ -84,25 +80,20 @@ pub fn warm(engine: std::sync::Weak<Engine>) {
     let _on = Warming;
     let t0 = std::time::Instant::now();
     let mut total = 0;
-    let mac = cfg!(target_os = "macos");
-    let bar = mac.then_some(WarmBar);
+    let bar = WarmBar;
     loop {
         let Some(e) = engine.upgrade() else { return };
         let mut gpu = e.gpu.lock().unwrap_or_else(|p| p.into_inner());
-        if mac && total == 0 {
+        if total == 0 {
             let (held, all) = gpu.model.cached_experts();
             crate::gmodel::warm_report_begin(all.saturating_sub(held));
         }
-        let filled = gpu.model.warm_step(if mac { 64 } else { 24 }).unwrap_or(0);
+        let filled = gpu.model.warm_step(64).unwrap_or(0);
         total += filled;
-        if mac {
-            crate::gmodel::warm_report_at(total);
-        }
+        crate::gmodel::warm_report_at(total);
         if filled == 0 {
-            if mac {
-                drop(bar);
-                gpu.model.start_warm(false);
-            }
+            drop(bar);
+            gpu.model.start_warm(false);
             ipc::log("info", format!("gpu cache filled with {total} experts in {:.1}s", t0.elapsed().as_secs_f64()));
             return;
         }
@@ -179,22 +170,12 @@ pub struct GpuState {
     live: Option<(GSession, Vec<u32>)>,
     snap: Option<(GSession, Vec<u32>)>,
     base: Option<(GSession, Vec<u32>)>,
-    trail: Option<(GSession, Vec<u32>)>,
     stop: Option<Arc<AtomicBool>>,
 }
 
-const TRAIL: usize = 32;
 const STOPPED: &str = "stopped";
 
 impl GpuState {
-    fn tread(&mut self) {
-        let Some((s, c)) = &self.live else { return };
-        let from = self.trail.as_ref().or(self.snap.as_ref()).map(|t| t.1.len()).unwrap_or(0);
-        if c.len() >= from + TRAIL && self.model.leave_trail() {
-            self.trail = Some((s.clone(), c.clone()));
-        }
-    }
-
     fn stopped(&self) -> bool {
         self.stop.as_ref().map(|s| s.load(Ordering::Relaxed)).unwrap_or(false)
     }
@@ -258,19 +239,9 @@ impl GpuState {
 
     fn again(&mut self) -> Result<(), String> {
         let c = self.live.take().map(|l| l.1).ok_or("no active session")?;
-        let from = match self.trail.clone().filter(|(_, t)| c.starts_with(t)) {
-            Some((s, t)) => {
-                self.model.follow_trail()?;
-                let n = t.len();
-                self.live = Some((s, t));
-                n
-            }
-            None => {
-                let mut probe = c.clone();
-                probe.push(0);
-                self.prepare(&probe)?
-            }
-        };
+        let mut probe = c.clone();
+        probe.push(0);
+        let from = self.prepare(&probe)?;
         let chunk = self.model.prefill_chunk();
         self.model.careful = true;
         let r = c[from..].chunks(chunk).try_for_each(|ch| if self.stopped() { Err(STOPPED.to_string()) } else { self.feed_once(ch, false, 0).map(|_| ()) });
@@ -544,7 +515,7 @@ pub fn load(id: &str, context: usize, prefer: Option<&str>, turbo: bool) -> Resu
                 if let Some(v) = read_usage(&usage_path, model.cfg.n_layer, model.cfg.n_expert) {
                     g.set_usage(&v);
                 }
-                break GpuState { fit: Fit::new(), model: g, live: None, snap: None, base: None, trail: None, stop: None };
+                break GpuState { fit: Fit::new(), model: g, live: None, snap: None, base: None, stop: None };
             }
             Err(e) if retry && e.contains("allocat") => {
                 ipc::log("info", format!("GPU load did not fit ({e}), retrying with a smaller expert cache"));
@@ -722,7 +693,6 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let mut rest = 8usize;
     let (mut rate_s, mut rate_p, mut tries) = (0f64, 0f64, 0usize);
     gpu_guard.model.writing = true;
-    gpu_guard.trail = None;
     gpu_guard.stop = Some(Arc::clone(cancel));
     let mut bans: Vec<u32> = Vec::new();
     if out.quiet {
@@ -772,7 +742,6 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         if left == 0 {
             break;
         }
-        gpu_guard.tread();
         if !written.is_empty() {
             written.push(t);
             let guess = if out.call.is_some() { seen_before(&written, left.min(7)) } else { Vec::new() };
@@ -852,7 +821,6 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         strayed = out.lead();
     }
     gpu_guard.model.writing = false;
-    gpu_guard.trail = None;
     gpu_guard.stop = None;
     if let Some(r) = gpu_guard.model.g.prof_report() {
         ipc::log("info", r);
@@ -928,7 +896,6 @@ fn plain_base(engine: &Engine, effort: Effort) -> Vec<u32> {
 }
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>) {
-    let _perf = crate::os::perf_hold();
     let noted = params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4;
     if noted {
         messages.insert(0, ChatMessage::new("system", &plain_note(&engine, params.effort, false)));

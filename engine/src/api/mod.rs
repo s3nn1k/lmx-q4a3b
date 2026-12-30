@@ -80,9 +80,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     pool::init(threads);
     let engine = Arc::new(crate::runtime::load(&config.model, config.context, config.variant.as_deref(), config.turbo)?);
     let weak = Arc::downgrade(&engine);
-    if !cfg!(target_os = "macos") {
-        crate::runtime::start_ram_warm(&engine);
-    }
     crate::runtime::WARMING.store(true, std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(move || crate::runtime::warm(weak));
     let listener = TcpListener::bind((config.host.as_str(), config.port)).map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;

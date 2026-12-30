@@ -46,15 +46,10 @@ pub struct Gpu {
     pub t_fence: f64,
     sync_all: bool,
     pub coherent_amd: bool,
-    pub dot8: bool,
     prof: Option<Prof>,
     pub mm_part: u64,
-    pub mvi_q: u64,
-    pub mvi_d: u64,
-    pub mvi_s: u64,
-    pub mvi_next: u64,
     tag: Option<&'static str>,
-    relay: Option<Relay>,
+    relay: Relay,
     share: Vec<u32>,
     _vkc: Vk,
 }
@@ -128,29 +123,13 @@ impl Gpu {
         let prio = [1.0f32];
         let qci: Vec<vk::DeviceQueueCreateInfo> = std::iter::once(qfam).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true).timeline_semaphore(true);
         let core = vk::PhysicalDeviceFeatures::default();
         let exts = unsafe { inst.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().map(|c| c == n).unwrap_or(false));
         let coherent_amd = has_ext(vk::AMD_DEVICE_COHERENT_MEMORY_NAME);
         let mut fcoh = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default().device_coherent_memory(true);
-        let dot8 = {
-            let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
-            let mut qf = vk::PhysicalDeviceFeatures2::default().push_next(&mut q13);
-            unsafe { inst.get_physical_device_features2(pd, &mut qf) };
-            let _ = qf;
-            let new = props.api_version >= vk::make_api_version(0, 1, 3, 0);
-            new && q13.shader_integer_dot_product == vk::TRUE && !cfg!(target_os = "macos") && std::env::var("LMX_NODOT8").is_err()
-        };
-        let relays = cfg!(target_os = "macos");
-        if relays {
-            f12 = f12.timeline_semaphore(true);
-        }
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(true);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core).push_next(&mut f11).push_next(&mut f12);
-        if dot8 {
-            f2 = f2.push_next(&mut f13);
-        }
         if coherent_amd {
             f2 = f2.push_next(&mut fcoh);
         }
@@ -174,20 +153,16 @@ impl Gpu {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
         let fence2 = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
         let alt = (cbs[1], fence2, false);
-        let relay = if relays {
-            let line = || {
-                let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-                unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| e.to_string())
-            };
-            let ring = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(RELAYS)) }.map_err(|e| e.to_string())?;
-            Some(Relay { told: line()?, heard: line()?, ring, turn: 0, count: 0, hold: 0 })
-        } else {
-            None
+        let line = || {
+            let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) }.map_err(|e| e.to_string())
         };
+        let ring = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(RELAYS)) }.map_err(|e| e.to_string())?;
+        let relay = Relay { told: line()?, heard: line()?, ring, turn: 0, count: 0, hold: 0 };
         let share = vec![qfam];
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), vram_used: 0, chunk: ARENA_CHUNK, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), vram_used: 0, chunk: ARENA_CHUNK, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, prof: None, mm_part: 0, tag: None, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -259,20 +234,8 @@ impl Gpu {
             ("attn_join", ATTN_JOIN),
             ("hc_late", HC_LATE),
             ("moe_fin", MOE_FIN),
-            ("q8rows", Q8ROWS),
         ] {
             g.add_pipeline(n, spv)?;
-        }
-        if g.dot8 && g.add_pipeline("moe_q8", MOE_Q8).is_err() {
-            g.dot8 = false;
-        }
-        if g.dot8 && std::env::var("LMX_NOMVI").is_err() {
-            for (n, spv) in [("mvi_l8", MVI_L8), ("mvi_l16", MVI_L16), ("mvi_l32", MVI_L32), ("mvi_l64", MVI_L64), ("mvi_l128", MVI_L128), ("mvi_l256", MVI_L256)] {
-                g.add_pipeline(n, spv)?;
-            }
-            g.mvi_q = g.buffer(MVI_RING * MVI_SLOT)?.0;
-            g.mvi_d = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
-            g.mvi_s = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
         }
         Ok(g)
     }
@@ -553,40 +516,6 @@ impl Gpu {
         }
     }
 
-    pub fn stage(&mut self, dst: vk::Buffer, dst_off: u64, parts: &[&[u8]]) -> Result<(), String> {
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        if total as u64 > STAGING {
-            self.flush_stage()?;
-            let mut off = dst_off;
-            for p in parts {
-                self.upload(dst, off, p)?;
-                off += p.len() as u64;
-            }
-            return Ok(());
-        }
-        if self.stage_used + total as u64 > STAGING {
-            self.flush_stage()?;
-        }
-        if self.stage_used == 0 {
-            self.wait()?;
-        }
-        let (sbuf, sptr) = {
-            let s = self.staging.as_ref().unwrap();
-            (s.buf, s.ptr)
-        };
-        let mut at = self.stage_used as usize;
-        for p in parts {
-            unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), sptr.add(at), p.len()) };
-            at += p.len();
-        }
-        self.begin();
-        unsafe {
-            self.dev.cmd_copy_buffer(self.cmd, sbuf, dst, &[vk::BufferCopy { src_offset: self.stage_used, dst_offset: dst_off, size: total as u64 }]);
-        }
-        self.stage_used = (at as u64 + 255) & !255;
-        Ok(())
-    }
-
     pub fn stage_done(&mut self) {
         if !self.recording && !self.pending {
             self.stage_used = 0;
@@ -679,18 +608,16 @@ impl Gpu {
         unsafe {
             self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
             let cbs = [self.cmd];
-            match self.relay.as_mut().filter(|r| r.hold > 0) {
-                Some(r) => {
-                    let (on, at, stage) = ([r.heard], [r.hold], [vk::PipelineStageFlags::ALL_COMMANDS]);
-                    let mut line = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&at);
-                    let si = [vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&on).wait_dst_stage_mask(&stage).push_next(&mut line)];
-                    r.hold = 0;
-                    self.dev.queue_submit(self.queue, &si, self.fence).map_err(|e| e.to_string())?;
-                }
-                None => {
-                    let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
-                    self.dev.queue_submit(self.queue, &si, self.fence).map_err(|e| e.to_string())?;
-                }
+            if self.relay.hold > 0 {
+                let r = &mut self.relay;
+                let (on, at, stage) = ([r.heard], [r.hold], [vk::PipelineStageFlags::ALL_COMMANDS]);
+                let mut line = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&at);
+                let si = [vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&on).wait_dst_stage_mask(&stage).push_next(&mut line)];
+                r.hold = 0;
+                self.dev.queue_submit(self.queue, &si, self.fence).map_err(|e| e.to_string())?;
+            } else {
+                let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                self.dev.queue_submit(self.queue, &si, self.fence).map_err(|e| e.to_string())?;
             }
         }
         self.t_submit += t0.elapsed().as_secs_f64();
@@ -699,14 +626,10 @@ impl Gpu {
         Ok(())
     }
 
-    pub fn relays(&self) -> bool {
-        self.relay.is_some()
-    }
-
     pub fn hand_over(&mut self) -> Result<u64, String> {
         self.begin();
         let t0 = std::time::Instant::now();
-        let r = self.relay.as_mut().ok_or("no relay on this system")?;
+        let r = &mut self.relay;
         r.count += 1;
         unsafe {
             self.dev.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
@@ -733,23 +656,19 @@ impl Gpu {
     }
 
     pub fn told(&self, mark: u64) -> bool {
-        self.relay.as_ref().map(|r| unsafe { self.dev.get_semaphore_counter_value(r.told) }.map(|v| v >= mark).unwrap_or(true)).unwrap_or(true)
+        unsafe { self.dev.get_semaphore_counter_value(self.relay.told) }.map(|v| v >= mark).unwrap_or(true)
     }
 
     pub fn reply(&self, mark: u64) {
-        if let Some(r) = &self.relay {
-            unsafe {
-                if self.dev.get_semaphore_counter_value(r.heard).map(|v| v < mark).unwrap_or(false) {
-                    self.dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(r.heard).value(mark)).ok();
-                }
+        unsafe {
+            if self.dev.get_semaphore_counter_value(self.relay.heard).map(|v| v < mark).unwrap_or(false) {
+                self.dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(self.relay.heard).value(mark)).ok();
             }
         }
     }
 
     pub fn reply_all(&self) {
-        if let Some(r) = &self.relay {
-            self.reply(r.count);
-        }
+        self.reply(self.relay.count);
     }
 
     pub fn wait(&mut self) -> Result<(), String> {
@@ -812,10 +731,8 @@ impl Drop for Gpu {
         self.reply_all();
         unsafe {
             self.dev.device_wait_idle().ok();
-            if let Some(r) = self.relay.take() {
-                self.dev.destroy_semaphore(r.told, None);
-                self.dev.destroy_semaphore(r.heard, None);
-            }
+            self.dev.destroy_semaphore(self.relay.told, None);
+            self.dev.destroy_semaphore(self.relay.heard, None);
             for p in self.pipes.values() {
                 self.dev.destroy_pipeline(*p, None);
             }
@@ -946,8 +863,6 @@ pub fn mv(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, first_row: usize, rows: us
 }
 
 const MM_PART: u64 = 8 << 20;
-const MVI_RING: u64 = 8;
-const MVI_SLOT: u64 = 8 * 8192;
 const MM_TARGET_WG: usize = 192;
 
 fn kind_id(kind: &str) -> u32 {
@@ -958,33 +873,6 @@ fn kind_id(kind: &str) -> u32 {
         "mv_q40" => 4,
         _ => 3,
     }
-}
-
-pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize) -> bool {
-    let pipe = match w.cols {
-        256 => "mvi_l8",
-        512 => "mvi_l16",
-        1024 => "mvi_l32",
-        2048 => "mvi_l64",
-        4096 => "mvi_l128",
-        8192 => "mvi_l256",
-        _ => return false,
-    };
-    if g.mvi_q == 0 || w.kind != "mv_q8" || n > 8 || x_stride != w.cols {
-        return false;
-    }
-    let nb = w.cols / 32;
-    let rps = 256 / nb;
-    let k = g.mvi_next % MVI_RING;
-    g.mvi_next += 1;
-    let (q, d, s) = (g.mvi_q + k * MVI_SLOT, g.mvi_d + k * 8 * 256 * 4, g.mvi_s + k * 8 * 256 * 4);
-    let p = Push::new().addr(x).addr(q).addr(d).addr(s).u32(w.cols as u32).u32((n * nb) as u32);
-    g.dispatch("q8rows", &p, (n * nb).div_ceil(64) as u32);
-    g.barrier();
-    let p = Push::new().addr(w.qs).addr(w.sc).addr(q).addr(d).addr(y).u32(w.cols as u32).u32(w.rows as u32).u32(n as u32).u32(w.rows as u32);
-    g.tag_shape(pipe, w.rows, w.cols);
-    g.dispatch(pipe, &p, w.rows.div_ceil(rps).min(224) as u32);
-    true
 }
 
 pub fn mm_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize, y_stride: usize, accumulate: bool) {
@@ -1035,9 +923,6 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
     static OLDN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static OLDB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let kid = kind_id(w.kind);
-    if kid == 0 && mm_int8(g, w, x, y, n, x_stride) {
-        return;
-    }
     if n <= 8 && w.cols % 256 == 0 && !*OLDB.get_or_init(|| std::env::var("LMX_OLDMVB").is_ok()) {
         let (pipe, rpw) = match kid { 0 => ("mvb_q8", 32), 1 => ("mvb_bf", 64), 2 => ("mvb_f32", 32), _ => ("mvb_q4k", 32) };
         let wg_rows = w.rows.div_ceil(rpw);

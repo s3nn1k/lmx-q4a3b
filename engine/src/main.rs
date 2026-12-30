@@ -17,13 +17,8 @@ mod runtime;
 mod simd;
 mod tokenizer;
 mod tools;
+mod os;
 mod turbo;
-#[cfg(windows)]
-#[path = "win32.rs"]
-mod os;
-#[cfg(not(windows))]
-#[path = "posix.rs"]
-mod os;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROTOCOL: u32 = 1;
@@ -37,7 +32,7 @@ pub fn compute_threads() -> usize {
         return n;
     }
     if n >= 6 {
-        if cfg!(target_os = "linux") { n - 1 } else { n - 2 }
+        n - 2
     } else if n >= 3 {
         n - 1
     } else {
